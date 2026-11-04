@@ -1,10 +1,435 @@
 #include <Arduino.h>
+#include <esp_task_wdt.h>
+
+#include <array>
+#include <cstdint>
+
+// Set to 0 to silence the state/voltage debug output on the serial port.
+#define DEBUG_PRINT 1
+
+// Set to 1 to skip the ADC and use a fixed battery voltage (for boards
+// without the cell-window front end, e.g. an ESP32 NodeMCU). Set it below
+// kCellLowShutdownV to test the low-voltage Grace exit.
+#define SIMULATE_BATTERY 1
+constexpr float kSimulatedBatteryV = 7.8f;
+
+namespace
+{
+    constexpr int kAdcSamples = 32; // Samples averaged per battery measurement
+
+    // Cell window front end, least-squares fit of 32 measured points
+    // (8.6 V -> 931 mV ... 5.5 V -> 137 mV). V_adc = Gain * (V_bat - Offset).
+    // Max error about 13 mV on the pack voltage. Re-fit if the front end changes.
+    constexpr float kFrontEndGain = 0.2566f;
+    constexpr float kFrontEndOffsetV = 4.979f;
+
+    constexpr float kCellLowShutdownV = 7.4f; // 2S pack voltage threshold
+    constexpr float kCellFloorV = 6.4f;       // log-only warning during ShutDown
+    constexpr uint8_t kLowVoltageConfirmReads = 3;
+    constexpr uint32_t kBatteryCheckIntervalMs = 1000UL;
+
+    constexpr int kUnassignedPin = -1;
+
+    // Assign these only after the board and electrical interfaces are verified.
+    constexpr int kPi3v3SensePin = 27;      // 5 for C3
+    constexpr int kRequestShutdownPin = 16; // 6 for C3
+    constexpr int kPowerGoodPin = 26;       // 4 for C3
+    constexpr int kBuckEnablePin = 25;      // 10 for C3
+    constexpr int kStatusPin = 17;          // 3 for C3
+    constexpr int kBattery_ADC_Pin = 34;    // 0 for C3
+    constexpr int kVcc_ADC_Pin = 35;        // 1 for C3 (5 V rail monitor)
+
+    // 5 V rail divider: 390k (top) / 56k (bottom), about 7.96:1.
+    constexpr float kVccDividerRatio = (390000.0f + 56000.0f) / 56000.0f;
+
+    constexpr uint32_t kPowerGoodSampleMs = 1000UL; // PWR_Good sample interval
+    constexpr uint32_t kWatchdogTimeoutS = 10;
+
+    // constexpr uint32_t kGracePeriodMs = 3UL * 60UL * 1000UL;          // 3min
+    constexpr uint32_t kGracePeriodMs = 1UL * 10UL * 1000UL; // 10s during testing
+    // constexpr uint32_t kShutdownWatchdogMs = 4UL * 60UL * 1000UL;     // 4min
+    constexpr uint32_t kShutdownWatchdogMs = 1UL * 10UL * 1000UL; // 10s during testing
+
+    constexpr uint32_t kPowerInterruptionMs = 300UL; // 300ms
+    constexpr uint32_t kStartupFlashMs = 6000UL;     // 6s
+
+    enum class State : uint8_t
+    {
+        BootWaitForPower,
+        StartupFlash,
+        Idle,
+        Grace,
+        Shutdown,
+        Recovery,
+    };
+
+    State state = State::BootWaitForPower;
+    uint32_t stateStartedAt = 0;
+    uint32_t lastBatteryCheckAt = 0;
+    uint8_t lowVoltageReads = 0;
+    bool floorWarned = false;
+    bool hardwareConfigured = false;
+    bool powerReturnedDuringShutdown = false;
+    bool statusOutput = false;
+
+    bool elapsed(uint32_t now, uint32_t since, uint32_t duration)
+    {
+        return static_cast<uint32_t>(now - since) >= duration;
+    }
+
+    bool pinsAreConfigured()
+    {
+        constexpr std::array<int, 7> pins = {
+            kPi3v3SensePin,
+            kRequestShutdownPin,
+            kPowerGoodPin,
+            kBuckEnablePin,
+            kStatusPin,
+            kBattery_ADC_Pin,
+            kVcc_ADC_Pin,
+        };
+
+        for (size_t i = 0; i < pins.size(); ++i)
+        {
+            if (pins[i] < 0)
+            {
+                return false;
+            }
+            for (size_t j = i + 1; j < pins.size(); ++j)
+            {
+                if (pins[i] == pins[j])
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    const char *stateName(State s)
+    {
+        switch (s)
+        {
+        case State::BootWaitForPower:
+            return "BootWaitForPower";
+        case State::StartupFlash:
+            return "StartupFlash";
+        case State::Idle:
+            return "Idle";
+        case State::Grace:
+            return "Grace";
+        case State::Shutdown:
+            return "Shutdown";
+        case State::Recovery:
+            return "Recovery";
+        }
+        return "Unknown";
+    }
+
+    void enterState(State next, uint32_t now)
+    {
+        if (next == state && stateStartedAt != 0)
+        {
+            return;
+        }
+        state = next;
+        stateStartedAt = now;
+        lastBatteryCheckAt = now;
+        lowVoltageReads = 0;
+        floorWarned = false;
+#if DEBUG_PRINT
+        Serial.printf("[%lu ms] State: %s\n", static_cast<unsigned long>(now),
+                      stateName(next));
+#endif
+    }
+
+    void enterGrace(uint32_t now)
+    {
+        enterState(State::Grace, now);
+    }
+
+    // EN is driven through an N-MOSFET that pulls the buck EN low, so the GPIO
+    // is active-low for the buck. The gate pull-up keeps the buck off while the
+    // controller boots.
+    void setBuck(bool enabled)
+    {
+        digitalWrite(kBuckEnablePin, enabled ? LOW : HIGH);
+    }
+
+    void setStatus(bool on)
+    {
+        if (on != statusOutput)
+        {
+            digitalWrite(kStatusPin, on ? HIGH : LOW);
+            statusOutput = on;
+        }
+    }
+
+    void updateStatus(uint32_t now)
+    {
+        const uint32_t stateElapsed = static_cast<uint32_t>(now - stateStartedAt);
+        bool on = false;
+
+        switch (state)
+        {
+        case State::StartupFlash:
+            on = stateElapsed < kStartupFlashMs &&
+                 ((stateElapsed / 1000UL) % 2UL == 0UL);
+            break;
+        case State::Idle:
+            on = stateElapsed % 5000UL < 500UL;
+            break;
+        case State::Grace:
+            on = stateElapsed % 2000UL < 500UL;
+            break;
+        case State::Shutdown:
+        case State::Recovery:
+            on = stateElapsed % 1000UL < 500UL;
+            break;
+        case State::BootWaitForPower:
+            break;
+        }
+
+        setStatus(on);
+    }
+
+    // Averaged calibrated pin voltage in volts.
+    float readPinVolts(int pin)
+    {
+        uint32_t totalMv = 0;
+        for (int i = 0; i < kAdcSamples; i++)
+        {
+            // analogReadMilliVolts applies the factory calibration
+            totalMv += analogReadMilliVolts(pin);
+            delay(1);
+        }
+        return (totalMv / static_cast<float>(kAdcSamples)) / 1000.0f;
+    }
+
+    // Returns the 2S pack voltage in volts.
+    float readBatteryVoltage()
+    {
+#if SIMULATE_BATTERY
+        return kSimulatedBatteryV;
+#else
+        return readPinVolts(kBattery_ADC_Pin) / kFrontEndGain + kFrontEndOffsetV;
+#endif
+    }
+
+    // Returns the 5 V rail in volts. Logged only; not yet used to compensate
+    // the battery reading.
+    float readVccVoltage()
+    {
+#if SIMULATE_BATTERY
+        return 5.0f;
+#else
+        return readPinVolts(kVcc_ADC_Pin) * kVccDividerRatio;
+#endif
+    }
+
+    bool batteryLow(uint32_t now)
+    {
+        if (!elapsed(now, lastBatteryCheckAt, kBatteryCheckIntervalMs))
+        {
+            return false;
+        }
+        lastBatteryCheckAt = now;
+
+        const float vBat = readBatteryVoltage();
+#if DEBUG_PRINT
+        Serial.printf("[%lu ms] Battery: %.2f V  Vcc: %.3f V\n",
+                      static_cast<unsigned long>(now), vBat, readVccVoltage());
+#endif
+        lowVoltageReads = (vBat < kCellLowShutdownV)
+                              ? static_cast<uint8_t>(lowVoltageReads + 1)
+                              : 0;
+        return lowVoltageReads >= kLowVoltageConfirmReads;
+    }
+
+    // Log-only for now: warn once per ShutDown when the pack drops below the floor.
+    void checkBatteryFloor(uint32_t now)
+    {
+        if (!elapsed(now, lastBatteryCheckAt, kBatteryCheckIntervalMs))
+        {
+            return;
+        }
+        lastBatteryCheckAt = now;
+
+        const float vBat = readBatteryVoltage();
+#if DEBUG_PRINT
+        Serial.printf("[%lu ms] Battery: %.2f V  Vcc: %.3f V\n",
+                      static_cast<unsigned long>(now), vBat, readVccVoltage());
+#endif
+        if (vBat < kCellFloorV && !floorWarned)
+        {
+            floorWarned = true;
+            Serial.printf("[%lu ms] WARNING: battery %.2f V below %.2f V floor\n",
+                          static_cast<unsigned long>(now), vBat, kCellFloorV);
+        }
+    }
+
+    // PWR_Good is sampled once per kPowerGoodSampleMs; the last sample is held
+    // in between, so contact bounce or noise between samples is ignored.
+    bool readPowerGood(uint32_t now)
+    {
+        static bool sample = false;
+        static uint32_t sampledAt = 0;
+        static bool sampled = false;
+
+        if (!sampled || elapsed(now, sampledAt, kPowerGoodSampleMs))
+        {
+            sample = digitalRead(kPowerGoodPin) == HIGH;
+            sampledAt = now;
+            sampled = true;
+        }
+        return sample;
+    }
+
+    void updateController(uint32_t now)
+    {
+        const bool powerGood = readPowerGood(now);
+
+        switch (state)
+        {
+        case State::BootWaitForPower:
+            if (powerGood)
+            {
+                setBuck(true);
+                enterState(State::StartupFlash, now);
+            }
+            break;
+
+        case State::StartupFlash:
+            if (!powerGood)
+            {
+                enterGrace(now);
+            }
+            else if (elapsed(now, stateStartedAt, kStartupFlashMs))
+            {
+                enterState(State::Idle, now);
+            }
+            break;
+
+        case State::Idle:
+            if (!powerGood)
+            {
+                enterGrace(now);
+            }
+            break;
+
+        case State::Grace:
+            if (powerGood)
+            {
+                enterState(State::Idle, now);
+            }
+            else if (elapsed(now, stateStartedAt, kGracePeriodMs) ||
+                     batteryLow(now))
+            {
+                digitalWrite(kRequestShutdownPin, HIGH);
+                powerReturnedDuringShutdown = false;
+                enterState(State::Shutdown, now);
+            }
+            break;
+
+        case State::Shutdown:
+            checkBatteryFloor(now);
+            if (powerGood)
+            {
+                powerReturnedDuringShutdown = true;
+            }
+            if (digitalRead(kPi3v3SensePin) == LOW ||
+                elapsed(now, stateStartedAt, kShutdownWatchdogMs))
+            {
+                setBuck(false);
+                enterState(State::Recovery, now);
+            }
+            break;
+
+        case State::Recovery:
+            if ((powerReturnedDuringShutdown &&
+                 elapsed(now, stateStartedAt, kPowerInterruptionMs)) ||
+                (!powerReturnedDuringShutdown && powerGood))
+            {
+                digitalWrite(kRequestShutdownPin, LOW);
+                setBuck(true);
+                enterState(State::Idle, now);
+            }
+            break;
+        }
+
+        updateStatus(now);
+    }
+
+} // namespace
 
 void setup()
 {
+    Serial.begin(115200);
+
+    if (!pinsAreConfigured())
+    {
+        Serial.println(
+            "ERROR: Assign seven unique GPIO pins in src/main.cpp before use.");
+        return;
+    }
+    hardwareConfigured = true;
+
+    // A hung loop reboots the controller; the MOSFET gate pull-up then holds
+    // the buck off until the state machine restarts.
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+    const esp_task_wdt_config_t wdtConfig = {
+        .timeout_ms = kWatchdogTimeoutS * 1000,
+        .idle_core_mask = 0,
+        .trigger_panic = true,
+    };
+    if (esp_task_wdt_reconfigure(&wdtConfig) != ESP_OK)
+    {
+        esp_task_wdt_init(&wdtConfig);
+    }
+#else
+    esp_task_wdt_init(kWatchdogTimeoutS, true);
+#endif
+    esp_task_wdt_add(nullptr);
+
+    digitalWrite(kRequestShutdownPin, LOW);
+    pinMode(kRequestShutdownPin, OUTPUT);
+    setBuck(false);
+    pinMode(kBuckEnablePin, OUTPUT);
+    digitalWrite(kStatusPin, LOW);
+    pinMode(kStatusPin, OUTPUT);
+    pinMode(kPi3v3SensePin, INPUT_PULLUP);
+    pinMode(kPowerGoodPin, INPUT_PULLDOWN);
+
+#if !SIMULATE_BATTERY
+    pinMode(kBattery_ADC_Pin, INPUT);
+    pinMode(kVcc_ADC_Pin, INPUT);
+    analogReadResolution(12);
+#if CONFIG_IDF_TARGET_ESP32C3
+    // The C3 0 dB range tops out near 0.75 V, so use 2.5 dB (~1.05 V)
+    analogSetPinAttenuation(kBattery_ADC_Pin, ADC_2_5db);
+    analogSetPinAttenuation(kVcc_ADC_Pin, ADC_2_5db);
+#else
+    // 0 dB: ~0.1-0.95 V on the classic ESP32; the front end outputs 137-931 mV
+    analogSetPinAttenuation(kBattery_ADC_Pin, ADC_0db);
+    analogSetPinAttenuation(kVcc_ADC_Pin, ADC_0db);
+#endif
+#endif
+
+    const bool pi3v3Present = digitalRead(kPi3v3SensePin) == HIGH;
+    Serial.printf("Startup sample: 3V3_sense=%s\n",
+                  pi3v3Present ? "high" : "low");
+
+    enterState(State::BootWaitForPower, millis());
 }
 
 void loop()
 {
-    delay(1000);
+    if (!hardwareConfigured)
+    {
+        delay(1000);
+        return;
+    }
+
+    esp_task_wdt_reset();
+    updateController(millis());
 }
