@@ -30,14 +30,25 @@ namespace
 
     constexpr int kUnassignedPin = -1;
 
-    // Assign these only after the board and electrical interfaces are verified.
-    constexpr int kPi3v3SensePin = 27;      // 5 for C3
-    constexpr int kRequestShutdownPin = 16; // 6 for C3
-    constexpr int kPowerGoodPin = 26;       // 4 for C3
-    constexpr int kBuckEnablePin = 25;      // 10 for C3
-    constexpr int kStatusPin = 17;          // 3 for C3
-    constexpr int kBattery_ADC_Pin = 34;    // 0 for C3
-    constexpr int kVcc_ADC_Pin = 35;        // 1 for C3 (5 V rail monitor)
+#if CONFIG_IDF_TARGET_ESP32C3
+    // ESP32-C3 SuperMini pin map
+    constexpr int kPi3v3SensePin = 5;
+    constexpr int kRequestShutdownPin = 6;
+    constexpr int kPowerGoodPin = 4;
+    constexpr int kBuckEnablePin = 10;
+    constexpr int kStatusPin = 3;
+    constexpr int kBattery_ADC_Pin = 0;
+    constexpr int kVcc_ADC_Pin = 1; // 5 V rail monitor
+#else
+    // ESP32 WROOM32 breadboard test pin map
+    constexpr int kPi3v3SensePin = 27;
+    constexpr int kRequestShutdownPin = 16;
+    constexpr int kPowerGoodPin = 26;
+    constexpr int kBuckEnablePin = 25;
+    constexpr int kStatusPin = 17;
+    constexpr int kBattery_ADC_Pin = 34;
+    constexpr int kVcc_ADC_Pin = 35; // 5 V rail monitor
+#endif
 
     // 5 V rail divider: 390k (top) / 56k (bottom), about 7.96:1.
     constexpr float kVccDividerRatio = (390000.0f + 56000.0f) / 56000.0f;
@@ -50,7 +61,7 @@ namespace
     // constexpr uint32_t kShutdownWatchdogMs = 4UL * 60UL * 1000UL;     // 4min
     constexpr uint32_t kShutdownWatchdogMs = 1UL * 10UL * 1000UL; // 10s during testing
 
-    constexpr uint32_t kPowerInterruptionMs = 300UL; // 300ms
+    constexpr uint32_t kPowerInterruptionMs = 2000UL; // 2s, to be verified on real Pis
     constexpr uint32_t kStartupFlashMs = 6000UL;     // 6s
 
     enum class State : uint8_t
@@ -404,15 +415,9 @@ void setup()
     pinMode(kBattery_ADC_Pin, INPUT);
     pinMode(kVcc_ADC_Pin, INPUT);
     analogReadResolution(12);
-#if CONFIG_IDF_TARGET_ESP32C3
-    // The C3 0 dB range tops out near 0.75 V, so use 2.5 dB (~1.05 V)
-    analogSetPinAttenuation(kBattery_ADC_Pin, ADC_2_5db);
-    analogSetPinAttenuation(kVcc_ADC_Pin, ADC_2_5db);
-#else
-    // 0 dB: ~0.1-0.95 V on the classic ESP32; the front end outputs 137-931 mV
+    // 0 dB for the low-level front-end output; re-check the range on each chip
     analogSetPinAttenuation(kBattery_ADC_Pin, ADC_0db);
     analogSetPinAttenuation(kVcc_ADC_Pin, ADC_0db);
-#endif
 #endif
 
     const bool pi3v3Present = digitalRead(kPi3v3SensePin) == HIGH;
