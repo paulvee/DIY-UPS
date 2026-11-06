@@ -19,12 +19,13 @@ DIY UPS project aimed primarily at Raspberry Pi models. This repository currentl
 | `3V3_sense` | Input | 5 | 27 | Active-low; low indicates the Pi's 3.3 V rail is down and its shutdown is complete. Internal pull-up enabled. |
 | `Request_shutdown` | Output | 6 | 16 | Active-high; assert high to request Pi shutdown and hold high throughout shutdown. Clear low before the next buck enable. Initialized low. |
 | `PWR_Good` | Input | 4 | 26 | Active-high; high means 12 V is available, low means main power is lost. Sampled once per second; internal pull-down enabled. |
-| `EN` (`Buck_EN`) | Output | 10 | 25 | Logically active-high enable of the buck. Hardware: the GPIO drives an N-MOSFET (Q13, AO3400A) that pulls the buck EN low, with a 100K pull-up to +5 V, so the GPIO is active-low and a gate pull-up to 3.3 V keeps the buck off while the controller boots. |
+| `EN` (`Buck_EN`) | Output | 7 | 25 | Logically active-high enable of the buck. Hardware: the GPIO drives an N-MOSFET (Q13, AO3400A) that pulls the buck EN low, with a 100K pull-up to +5 V, so the GPIO is active-low and a gate pull-up to 3.3 V keeps the buck off while the controller boots. |
 | `Status` | Output | 3 | 17 | Active-high LED drive. |
+| `RGB LED` | Output | 10 | - | On-board WS2812 of the Waveshare ESP32-C3 Zero, driven with `neopixelWrite`. Same flash pattern as `Status`, with a colour per state: red for Idle (and the startup flash), green for Grace, blue for ShutDown and yellow for Recovery, at low brightness. C3 builds only (`USE_RGB_STATUS`); other boards lack this LED. |
 | `ADC` (`V_Bat`) | Input | 0 | 34 | 2S cell voltage through a level-shift front end (Q12, Q14) that maps 5.5 V to 137 mV and 8.6 V to 931 mV. Linear fit of 32 measured points: gain 0.2566, offset 4.979 V. Averaged over 32 samples. 0 dB attenuation. R50 is now 20K, so the gain and offset need to be re-fitted on the final front end. |
 | `V_Vcc` | Input | 1 | 35 | 5 V rail through a 390k/56k divider (about 7.96:1, 100 nF filter). Currently logged only; intended to compensate the battery reading later. |
 
-The pin numbers are set in `src/main.cpp`; the C3 numbers are noted in the comments. GPIO2 is a strapping pin on the C3 and is left unused.
+The pin numbers are set in `src/main.cpp`; the C3 numbers are noted in the comments. GPIO2 is a strapping pin on the C3 and is left unused. The Waveshare ESP32-C3 Zero is the current C3 test board.
 
 ## State Machine
 

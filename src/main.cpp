@@ -35,10 +35,14 @@ namespace
     constexpr int kPi3v3SensePin = 5;
     constexpr int kRequestShutdownPin = 6;
     constexpr int kPowerGoodPin = 4;
-    constexpr int kBuckEnablePin = 10;
+    constexpr int kBuckEnablePin = 7;
     constexpr int kStatusPin = 3;
     constexpr int kBattery_ADC_Pin = 0;
     constexpr int kVcc_ADC_Pin = 1; // 5 V rail monitor
+    // Waveshare ESP32-C3 Zero on-board WS2812 RGB LED. Shows the state in
+    // colour with the same flash pattern as the Status LED.
+    constexpr int kRgbLedPin = 10;
+#define USE_RGB_STATUS 1
 #else
     // ESP32 WROOM32 breadboard test pin map
     constexpr int kPi3v3SensePin = 27;
@@ -48,6 +52,7 @@ namespace
     constexpr int kStatusPin = 17;
     constexpr int kBattery_ADC_Pin = 34;
     constexpr int kVcc_ADC_Pin = 35; // 5 V rail monitor
+#define USE_RGB_STATUS 0
 #endif
 
     // 5 V rail divider: 390k (top) / 56k (bottom), about 7.96:1.
@@ -167,12 +172,46 @@ namespace
         digitalWrite(kBuckEnablePin, enabled ? LOW : HIGH);
     }
 
+#if USE_RGB_STATUS
+    // Colour per state, scaled down to keep the LED comfortable.
+    void stateColor(State s, uint8_t &r, uint8_t &g, uint8_t &b)
+    {
+        constexpr uint8_t kLevel = 8;
+        r = g = b = 0;
+        switch (s)
+        {
+        case State::StartupFlash:
+        case State::Idle:
+            r = kLevel; // red
+            break;
+        case State::Grace:
+            g = kLevel; // green
+            break;
+        case State::Shutdown:
+            b = kLevel; // blue
+            break;
+        case State::Recovery:
+            r = kLevel; // yellow
+            g = kLevel;
+            break;
+        case State::BootWaitForPower:
+            break;
+        }
+    }
+#endif
+
     void setStatus(bool on)
     {
         if (on != statusOutput)
         {
             digitalWrite(kStatusPin, on ? HIGH : LOW);
             statusOutput = on;
+#if USE_RGB_STATUS
+            uint8_t r, g, b;
+            stateColor(state, r, g, b);
+            // This LED shows red and green swapped with the core's byte order
+            neopixelWrite(kRgbLedPin, on ? g : 0, on ? r : 0, on ? b : 0);
+#endif
         }
     }
 
