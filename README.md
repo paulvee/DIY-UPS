@@ -22,8 +22,8 @@ DIY UPS project aimed primarily at Raspberry Pi models. This repository currentl
 | `EN` (`Buck_EN`) | Output | 7 | 25 | Logically active-high enable of the buck. Hardware: the GPIO drives an N-MOSFET (Q13, AO3400A) that pulls the buck EN low, with a 100K pull-up to +5 V, so the GPIO is active-low and a gate pull-up to 3.3 V keeps the buck off while the controller boots. |
 | `Status` | Output | 3 | 17 | Active-high LED drive. |
 | `RGB LED` | Output | 10 | - | On-board WS2812 of the Waveshare ESP32-C3 Zero, driven with `neopixelWrite`. Same flash pattern as `Status`, with a colour per state: red for Idle (and the startup flash), green for Grace, blue for ShutDown and yellow for Recovery, at low brightness. C3 builds only (`USE_RGB_STATUS`); other boards lack this LED. |
-| `ADC` (`V_Bat`) | Input | 0 | 34 | 2S cell voltage through a level-shift front end (Q12, Q14) that maps 5.5 V to 137 mV and 8.6 V to 931 mV. Linear fit of 32 measured points: gain 0.2566, offset 4.979 V. Averaged over 32 samples. 0 dB attenuation. R50 is now 20K, so the gain and offset need to be re-fitted on the final front end. |
-| `V_Vcc` | Input | 1 | 35 | 5 V rail through a 390k/56k divider (about 7.96:1, 100 nF filter). Currently logged only; intended to compensate the battery reading later. |
+| `ADC` (`V_Bat`) | Input | 0 | 34 | 2S cell voltage through a level-shift front end (Q12, Q14) that maps 5.5 V to 102 mV and 8.6 V to 689 mV. Linear fit of 32 measured points at a 5.00 V supply (R50 = 20K): gain 0.18974, offset 4.973 V. Averaged over 32 samples. 0 dB attenuation. Not yet compensated for the 5 V rail. A 1 µF ceramic capacitor at the pin was used in bench testing. |
+| `V_Vcc` | Input | 1 | 35 | 5 V rail through a 390k/56k divider (measured 396.6k/55.49k, about 8.15:1). A 1 µF ceramic filter capacitor at the pin was used in bench testing. Currently logged only; intended to compensate the battery reading later. |
 
 The pin numbers are set in `src/main.cpp`; the C3 numbers are noted in the comments. GPIO2 is a strapping pin on the C3 and is left unused. The Waveshare ESP32-C3 Zero is the current C3 test board.
 
@@ -57,24 +57,34 @@ If `PWR_Good` returned during ShutDown, wait at least 2 seconds after disabling 
 
 ## Watchdog
 
-The ESP32 task watchdog (10 s) reboots a hung controller. The gate pull-up keeps the buck off until the state machine restarts, so a watchdog reboot cuts the Pi's power briefly.
+The controller loop is not registered with the ESP32 task watchdog, to avoid a loop-watchdog reboot interrupting power to the Pi. A hung loop will therefore not be recovered by this watchdog and may leave the UPS unable to respond to power loss or a low battery. The independent buck UVLO remains the battery-protection backstop.
+
+Other reset causes, including the ESP32 framework's interrupt watchdog, can still reboot the controller. The gate pull-up and startup sequence turn the buck off during a reset, interrupting Pi power. This is separate from the ShutDown state timeout described above, which remains enabled.
 
 ## Test Configuration
 
 These settings in `src/main.cpp` are for bench testing and must be restored for the real hardware:
 
-- `SIMULATE_BATTERY` is 1: the ADC is skipped and a fixed battery voltage (`kSimulatedBatteryV`, 7.8 V) is used. Set it to 0 to use the real front end. Set the simulated voltage below 7.4 V to test the low-voltage exit from Grace.
+- `ADC_LOG` is 1: in Idle, the averaged raw mV at both ADC pins and the derived pack and rail voltages are printed once per second, for calibrating the front end. It works with `SIMULATE_BATTERY` on or off. Set it to 0 to silence it.
+- `SIMULATE_BATTERY` is 0: the controller uses the real front-end ADC reading for battery decisions. Set it to 1 to use the fixed battery voltage (`kSimulatedBatteryV`, 7.8 V); set the simulated voltage below 7.4 V to test the low-voltage exit from Grace.
 - The Grace period and the ShutDown watchdog are both 10 s instead of 3 min and 4 min.
-- `DEBUG_PRINT` is 1: state transitions and battery readings are printed. Set it to 0 to silence them.
+- `DEBUG_PRINT` is 1: startup, state transitions and battery readings are printed. While waiting for `PWR_Good` at boot, a message is also printed once per second so it can be seen after the USB terminal connects. Set it to 0 to silence these debug messages.
+
+## Bench Results
+
+- On the Waveshare ESP32-C3 Zero with 1 µF ceramic capacitors at both ADC pins and a USB rail measured at 4.977 V, averaged readings were stable at battery inputs of 5.6, 8.0 and 8.6 V. The reported battery voltage was about 30–38 mV high at these points; this is not a full accuracy or noise characterization.
+- With real ADC readings enabled, three consecutive readings below 7.4 V in Grace triggered ShutDown, and a reading below 6.4 V in ShutDown produced the log-only warning. The test ShutDown timeout then led to Recovery. Recovery can return to Idle even when the battery is low; the independent buck UVLO is intended to provide the 6 V cutoff.
+- With the battery connected, removing the 5 V supply from the ADC front end while the C3 remained USB-powered produced an invalid battery reading at the ADC's apparent upper limit. This does not establish the actual pin voltage or validate the C3-unpowered case.
 
 ## Open Details
 
-- Re-fit the front-end gain and offset: R50 changed from 24K to 20K and the earlier fit used the WROOM32 ADC. Verify on the C3 that the 0 dB range covers the front-end output.
+- Measure the front-end dependence on the 5 V rail (sweep the supply, e.g. 4.8, 5.0, 5.2 V) and decide whether to use the `V_Vcc` reading to compensate the battery voltage. Verify the C3 ADC range over the operating range.
 - Re-measure the ADC front end on the PCB, including drift with temperature, and verify the 7.4 V threshold against a multimeter.
-- Decide whether to use the 5 V rail measurement to compensate the battery reading.
+- Review ADC pin voltages and protection during startup and supply loss, including with the battery connected and the C3 unpowered.
 - Decide whether the 6.4 V floor should disable the buck instead of only logging.
 - Verify on real Raspberry Pis (several models) that the 2 s power interruption in Recovery is enough for a clean restart. The 300 ms pulse was verified with an oscilloscope.
 - Confirm the electrical interfaces and the GPIO mapping on the final hardware.
+- Harden the firmware against hangs and revisit recovery from controller faults without interrupting Pi power.
 
 ## Development
 

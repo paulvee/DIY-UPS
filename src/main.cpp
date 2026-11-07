@@ -1,5 +1,4 @@
 #include <Arduino.h>
-#include <esp_task_wdt.h>
 
 #include <array>
 #include <cstdint>
@@ -7,21 +6,26 @@
 // Set to 0 to silence the state/voltage debug output on the serial port.
 #define DEBUG_PRINT 1
 
+// Set to 1 to print the raw ADC pin voltages once per second while in Idle,
+// for calibrating the front end. Works with SIMULATE_BATTERY on or off.
+#define ADC_LOG 1
+
 // Set to 1 to skip the ADC and use a fixed battery voltage (for boards
 // without the cell-window front end, e.g. an ESP32 NodeMCU). Set it below
 // kCellLowShutdownV to test the low-voltage Grace exit.
-#define SIMULATE_BATTERY 1
+#define SIMULATE_BATTERY 0
 constexpr float kSimulatedBatteryV = 7.8f;
 
 namespace
 {
     constexpr int kAdcSamples = 32; // Samples averaged per battery measurement
 
-    // Cell window front end, least-squares fit of 32 measured points
-    // (8.6 V -> 931 mV ... 5.5 V -> 137 mV). V_adc = Gain * (V_bat - Offset).
-    // Max error about 13 mV on the pack voltage. Re-fit if the front end changes.
-    constexpr float kFrontEndGain = 0.2566f;
-    constexpr float kFrontEndOffsetV = 4.979f;
+    // Cell window front end (R50 = 20K), least-squares fit of 32 measured points
+    // at a 5.00 V supply (8.6 V -> 689 mV ... 5.5 V -> 102 mV).
+    // V_adc = Gain * (V_bat - Offset). Max error about 13 mV on the pack voltage.
+    // Measured with a 5.00 V rail only; the rail dependence is not compensated yet.
+    constexpr float kFrontEndGain = 0.18974f;
+    constexpr float kFrontEndOffsetV = 4.973f;
 
     constexpr float kCellLowShutdownV = 7.4f; // 2S pack voltage threshold
     constexpr float kCellFloorV = 6.4f;       // log-only warning during ShutDown
@@ -55,11 +59,11 @@ namespace
 #define USE_RGB_STATUS 0
 #endif
 
-    // 5 V rail divider: 390k (top) / 56k (bottom), about 7.96:1.
-    constexpr float kVccDividerRatio = (390000.0f + 56000.0f) / 56000.0f;
+    // 5 V rail divider, measured resistor values: 396.6k (top) / 55.49k (bottom),
+    // about 8.15:1.
+    constexpr float kVccDividerRatio = (396600.0f + 55490.0f) / 55490.0f;
 
     constexpr uint32_t kPowerGoodSampleMs = 1000UL; // PWR_Good sample interval
-    constexpr uint32_t kWatchdogTimeoutS = 10;
 
     // constexpr uint32_t kGracePeriodMs = 3UL * 60UL * 1000UL;          // 3min
     constexpr uint32_t kGracePeriodMs = 1UL * 10UL * 1000UL; // 10s during testing
@@ -83,6 +87,7 @@ namespace
     uint32_t stateStartedAt = 0;
     uint32_t lastBatteryCheckAt = 0;
     uint8_t lowVoltageReads = 0;
+    uint32_t lastAdcLogAt = 0;
     bool floorWarned = false;
     bool hardwareConfigured = false;
     bool powerReturnedDuringShutdown = false;
@@ -277,6 +282,26 @@ namespace
 #endif
     }
 
+#if ADC_LOG
+    // Prints the averaged mV at both ADC pins plus the derived pack and rail voltages.
+    void logAdc(uint32_t now)
+    {
+        if (!elapsed(now, lastAdcLogAt, 1000UL))
+        {
+            return;
+        }
+        lastAdcLogAt = now;
+
+        const float batPinV = readPinVolts(kBattery_ADC_Pin);
+        const float vccPinV = readPinVolts(kVcc_ADC_Pin);
+        Serial.printf("[%lu ms] ADC pin: Bat=%.1f mV  Vcc=%.1f mV | Vbat=%.3f V  Vcc=%.3f V\n",
+                      static_cast<unsigned long>(now), batPinV * 1000.0f,
+                      vccPinV * 1000.0f,
+                      batPinV / kFrontEndGain + kFrontEndOffsetV,
+                      vccPinV * kVccDividerRatio);
+    }
+#endif
+
     bool batteryLow(uint32_t now)
     {
         if (!elapsed(now, lastBatteryCheckAt, kBatteryCheckIntervalMs))
@@ -342,6 +367,17 @@ namespace
         switch (state)
         {
         case State::BootWaitForPower:
+#if DEBUG_PRINT
+            {
+                static uint32_t lastWaitingLogAt = 0;
+                if (!powerGood && elapsed(now, lastWaitingLogAt, 1000UL))
+                {
+                    lastWaitingLogAt = now;
+                    Serial.printf("[%lu ms] BootWaitForPower: PWR_Good GPIO%d is low\n",
+                                  static_cast<unsigned long>(now), kPowerGoodPin);
+                }
+            }
+#endif
             if (powerGood)
             {
                 setBuck(true);
@@ -361,6 +397,9 @@ namespace
             break;
 
         case State::Idle:
+#if ADC_LOG
+            logAdc(now);
+#endif
             if (!powerGood)
             {
                 enterGrace(now);
@@ -415,6 +454,9 @@ namespace
 void setup()
 {
     Serial.begin(115200);
+#if DEBUG_PRINT
+    Serial.println("Startup: setup entered");
+#endif
 
     if (!pinsAreConfigured())
     {
@@ -423,23 +465,6 @@ void setup()
         return;
     }
     hardwareConfigured = true;
-
-    // A hung loop reboots the controller; the MOSFET gate pull-up then holds
-    // the buck off until the state machine restarts.
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
-    const esp_task_wdt_config_t wdtConfig = {
-        .timeout_ms = kWatchdogTimeoutS * 1000,
-        .idle_core_mask = 0,
-        .trigger_panic = true,
-    };
-    if (esp_task_wdt_reconfigure(&wdtConfig) != ESP_OK)
-    {
-        esp_task_wdt_init(&wdtConfig);
-    }
-#else
-    esp_task_wdt_init(kWatchdogTimeoutS, true);
-#endif
-    esp_task_wdt_add(nullptr);
 
     digitalWrite(kRequestShutdownPin, LOW);
     pinMode(kRequestShutdownPin, OUTPUT);
@@ -450,7 +475,7 @@ void setup()
     pinMode(kPi3v3SensePin, INPUT_PULLUP);
     pinMode(kPowerGoodPin, INPUT_PULLDOWN);
 
-#if !SIMULATE_BATTERY
+#if !SIMULATE_BATTERY || ADC_LOG
     pinMode(kBattery_ADC_Pin, INPUT);
     pinMode(kVcc_ADC_Pin, INPUT);
     analogReadResolution(12);
@@ -474,6 +499,5 @@ void loop()
         return;
     }
 
-    esp_task_wdt_reset();
     updateController(millis());
 }
