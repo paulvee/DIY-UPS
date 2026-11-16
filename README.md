@@ -16,8 +16,8 @@ DIY UPS project aimed primarily at Raspberry Pi models. This repository currentl
 
 | Signal | Direction | C3 GPIO | WROOM32 GPIO (test) | Polarity and meaning |
 | --- | --- | --- | --- | --- |
-| `3V3_sense` | Input | 5 | 27 | Active-low; low indicates the Pi's 3.3 V rail is down and its shutdown is complete. Internal pull-up enabled. |
-| `Request_shutdown` | Output | 6 | 16 | Active-high; assert high to request Pi shutdown and hold high throughout shutdown. Clear low before the next buck enable. Initialized low. |
+| `3V3_sense` | Input | 6 | 27 | Active-low; low indicates the Pi's 3.3 V rail is down and its shutdown is complete. Internal pull-up enabled. |
+| `Request_shutdown` | Output | 5 | 16 | Active-high; assert high to request Pi shutdown and hold high throughout shutdown. Clear low before the next buck enable. Initialized low. |
 | `PWR_Good` | Input | 4 | 26 | Active-high; high means 12 V is available, low means main power is lost. Sampled once per second; internal pull-down enabled. |
 | `EN` (`Buck_EN`) | Output | 7 | 25 | Logically active-high enable of the buck. Hardware: the GPIO drives an N-MOSFET (Q13, AO3400A) that pulls the buck EN low, with a 100K pull-up to +5 V, so the GPIO is active-low and a gate pull-up to 3.3 V keeps the buck off while the controller boots. |
 | `Status` | Output | 3 | 17 | Active-high LED drive. |
