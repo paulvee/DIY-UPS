@@ -1,13 +1,13 @@
 # DIY UPS Controller
 
-DIY UPS project aimed primarily at Raspberry Pi models. This repository currently contains the controller firmware, targeting the ESP32-C3-MINI. The `esp32dev` environment (ESP32 WROOM32) is kept for breadboard testing.
+DIY UPS project aimed primarily at Raspberry Pi models. This repository contains controller firmware for generic ESP32-C3 modules and the Waveshare ESP32-C3 Zero. The ESP32 WROOM32 environment is retained as a secondary breadboard target.
 
 ## Target
 
 - Application: UPS for Raspberry Pi models 1 through 5
 - Controller: ESP32-C3-MINI-V1 (160 MHz, 400 KB SRAM, 384 KB ROM, 4 MB stacked flash)
 - Development environment: PlatformIO with the Arduino framework
-- Default environment: `esp32-c3-devkitm-1`, with USB CDC serial enabled because the SuperMini has no UART bridge. The `esp32dev` environment (WROOM32) is also defined; change `default_envs` in `platformio.ini` or use `pio run -e esp32dev`. The pin map in `src/main.cpp` follows the build target automatically.
+- Default environment: `esp32-c3-devkitm-1` for a generic ESP32-C3 module, with USB CDC serial enabled. For the Waveshare ESP32-C3 Zero pin map and RGB LED, select `esp32-c3-waveshare`. The pin map in `src/main.cpp` follows the selected build environment. The legacy `esp32dev` WROOM32 environment is optional.
 - I2C and SPI pins are kept free for a possible external ADC if the on-chip ADC proves too inaccurate.
 - Wi-Fi and Bluetooth are not needed and are not used.
 - The controller manages the power sequence: the buck stays off until the controller enables it. Independently of the firmware, the buck UVLO cuts out at a 6 V cell voltage as an emergency stop, and the charger always works.
@@ -47,9 +47,9 @@ Start a 3-minute timer. If `PWR_Good` returns high, return to Idle. If the timer
 
 Start a 4-minute watchdog timer and record if `PWR_Good` returns high during this state. Keep `Request_shutdown` high; it is a command, not a feedback signal. Detect shutdown completion when `3V3_sense` goes low. On a device without a PMIC, use a separate pulled-up GPIO that is dropped low at shutdown completion. When completion is detected, or the watchdog expires first, disable the buck and enter the Recovery state below.
 
-While in ShutDown, the battery voltage is printed once per second. If it falls below 6.4 V, a warning is printed once. This is log-only for now; it does not disable the buck.
+While in ShutDown, the battery voltage is printed once per second. If it falls below 6.4 V, a warning is printed once. This is log-only for now; it does not disable the buck. Flash Status 0.5 seconds on and 0.5 seconds off while the battery is at or above 6.4 V; keep it on without flashing while the battery is below 6.4 V.
 
-While the buck regulator is enabled, flash Status 0.5 seconds on and 0.5 seconds off. Keep the LED off while the buck regulator is disabled.
+While the buck regulator is enabled, flash Status 0.5 seconds on and 0.5 seconds off, except for the low-voltage indication above. Keep the LED off while the buck regulator is disabled, except while flashing in Recovery.
 
 ### Recovery (power-up after ShutDown)
 
@@ -57,7 +57,7 @@ If `PWR_Good` returned during ShutDown, wait at least 2 seconds after disabling 
 
 ## Watchdog
 
-The controller loop is not registered with the ESP32 task watchdog, to avoid a loop-watchdog reboot interrupting power to the Pi. A hung loop will therefore not be recovered by this watchdog and may leave the UPS unable to respond to power loss or a low battery. The independent buck UVLO remains the battery-protection backstop.
+The controller loop is not registered with the ESP32 task watchdog, to avoid a loop-watchdog reboot interrupting power to the Pi. A hung loop will therefore not be recovered by this watchdog and may leave the UPS unable to respond to power loss or a low battery. The independent buck UVLO remains the battery-protection backstop. Great care should be taken to prevent a hung procces (ADC read) or condition during operation.
 
 Other reset causes, including the ESP32 framework's interrupt watchdog, can still reboot the controller. The gate pull-up and startup sequence turn the buck off during a reset, interrupting Pi power. This is separate from the ShutDown state timeout described above, which remains enabled.
 
@@ -91,8 +91,17 @@ These settings in `src/main.cpp` are for bench testing and must be restored for 
 From the project directory:
 
 ```sh
+# Generic ESP32-C3 (default)
 pio run
 pio run -t upload
+
+# Waveshare ESP32-C3 Zero with RGB LED
+pio run -e esp32-c3-waveshare
+pio run -e esp32-c3-waveshare -t upload
+
+# Optional legacy ESP32 WROOM32
+pio run -e esp32dev
+
 pio device monitor
 ```
 

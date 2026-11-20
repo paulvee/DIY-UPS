@@ -1,10 +1,5 @@
-# ESP-IDF generated files
+# Build outputs
 build/
-sdkconfig
-sdkconfig.old
-sdkconfig.*
-!sdkconfig.defaults
-managed_components/
 
 # PlatformIO generated files
 .pio/

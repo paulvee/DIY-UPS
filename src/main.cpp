@@ -3,6 +3,9 @@
 #include <array>
 #include <cstdint>
 
+// Set to 0 to disable debug mode for testing
+#define DEBUG_MODE 1
+
 // Set to 0 to silence the state/voltage debug output on the serial port.
 #define DEBUG_PRINT 1
 
@@ -34,8 +37,8 @@ namespace
 
     constexpr int kUnassignedPin = -1;
 
-#if CONFIG_IDF_TARGET_ESP32C3
-    // ESP32-C3 SuperMini pin map
+#if defined(UPS_BOARD_ESP32C3_WAVESHARE) && CONFIG_IDF_TARGET_ESP32C3
+    // Waveshare ESP32-C3 Zero pin map
     constexpr int kPi3v3SensePin = 6;
     constexpr int kRequestShutdownPin = 5;
     constexpr int kPowerGoodPin = 4;
@@ -43,10 +46,21 @@ namespace
     constexpr int kStatusPin = 3;
     constexpr int kBattery_ADC_Pin = 0;
     constexpr int kVcc_ADC_Pin = 1; // 5 V rail monitor
-    // Waveshare ESP32-C3 Zero on-board WS2812 RGB LED. Shows the state in
+    // Waveshare ESP32-C3 Zero has on-board WS2812 RGB LED. Shows the state in
     // colour with the same flash pattern as the Status LED.
     constexpr int kRgbLedPin = 10;
 #define USE_RGB_STATUS 1
+
+#elif CONFIG_IDF_TARGET_ESP32C3
+    // ESP32-C3 Mini Generic pin map
+    constexpr int kPi3v3SensePin = 6;
+    constexpr int kRequestShutdownPin = 5;
+    constexpr int kPowerGoodPin = 4;
+    constexpr int kBuckEnablePin = 7;
+    constexpr int kStatusPin = 3;
+    constexpr int kBattery_ADC_Pin = 0;
+    constexpr int kVcc_ADC_Pin = 1; // 5 V rail monitor
+#define USE_RGB_STATUS 0
 #else
     // ESP32 WROOM32 breadboard test pin map
     constexpr int kPi3v3SensePin = 27;
@@ -66,12 +80,15 @@ namespace
 
     constexpr uint32_t kPowerGoodSampleMs = 1000UL; // PWR_Good sample interval
 
-    // constexpr uint32_t kGracePeriodMs = 3UL * 60UL * 1000UL;          // 3min
-    constexpr uint32_t kGracePeriodMs = 1UL * 10UL * 1000UL; // 10s during testing
-    // constexpr uint32_t kShutdownWatchdogMs = 4UL * 60UL * 1000UL;     // 4min
+#if DEBUG_MODE
+    constexpr uint32_t kGracePeriodMs = 1UL * 10UL * 1000UL;      // 10s during testing
     constexpr uint32_t kShutdownWatchdogMs = 1UL * 10UL * 1000UL; // 10s during testing
+#else
+    constexpr uint32_t kGracePeriodMs = 3UL * 60UL * 1000UL;      // 3min
+    constexpr uint32_t kShutdownWatchdogMs = 4UL * 60UL * 1000UL; // 4min
+#endif
 
-    constexpr uint32_t kPowerInterruptionMs = 2000UL; // 2s, to be verified on real Pis
+    constexpr uint32_t kPowerInterruptionMs = 2000UL; // 2s, to be verified on real Pi
     constexpr uint32_t kStartupFlashMs = 6000UL;      // 6s
 
     // State machine for UPS operation
@@ -91,9 +108,11 @@ namespace
     uint8_t lowVoltageReads = 0;
     uint32_t lastAdcLogAt = 0;
     bool floorWarned = false;
+    bool batteryBelowFloor = false;
     bool hardwareConfigured = false;
     bool powerReturnedDuringShutdown = false;
     bool statusOutput = false;
+    State statusState = State::BootWaitForPower;
 
     /*********************************************************************
      * Check if a certain duration has elapsed since a given timestamp
@@ -191,6 +210,7 @@ namespace
         lastBatteryCheckAt = now;
         lowVoltageReads = 0;
         floorWarned = false;
+        batteryBelowFloor = false;
 #if DEBUG_PRINT
         Serial.printf("[%lu ms] State: %s\n", static_cast<unsigned long>(now),
                       stateName(next));
@@ -267,10 +287,11 @@ namespace
      */
     void setStatus(bool on)
     {
-        if (on != statusOutput)
+        if (on != statusOutput || state != statusState)
         {
             digitalWrite(kStatusPin, on ? HIGH : LOW);
             statusOutput = on;
+            statusState = state;
 #if USE_RGB_STATUS
             uint8_t r, g, b;
             stateColor(state, r, g, b);
@@ -303,9 +324,11 @@ namespace
         case State::Grace:
             on = stateElapsed % 2000UL < 500UL;
             break;
-        case State::Shutdown:
         case State::Recovery:
             on = stateElapsed % 1000UL < 500UL;
+            break;
+        case State::Shutdown:
+            on = batteryBelowFloor || stateElapsed % 1000UL < 500UL;
             break;
         case State::BootWaitForPower:
             break;
@@ -436,7 +459,8 @@ namespace
         Serial.printf("[%lu ms] Battery: %.2f V  Vcc: %.3f V\n",
                       static_cast<unsigned long>(now), vBat, readVccVoltage());
 #endif
-        if (vBat < kCellFloorV && !floorWarned)
+        batteryBelowFloor = vBat < kCellFloorV;
+        if (batteryBelowFloor && !floorWarned)
         {
             floorWarned = true;
             Serial.printf("[%lu ms] WARNING: battery %.2f V below %.2f V floor\n",
