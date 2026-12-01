@@ -1,10 +1,18 @@
-#include <Arduino.h> // Include the Arduino core library for setup() and loop() functions
+#include <Arduino.h> // Include the Arduino core library
 
 #include <array>
 #include <cstdint>
 
+#define VERSION "1.0.0"
+
 // Set to 0 to disable debug mode for testing
 #define DEBUG_MODE 1
+
+// Set to 0 to disable the buck converter at all times; 1 allows normal control
+#define NO_BUCK 0
+
+// Set to 1 to measure the ADC inputs without running the state machine
+#define CAL_ADC 1
 
 // Set to 0 to silence the state/voltage debug output on the serial port.
 #define DEBUG_PRINT 1
@@ -29,6 +37,7 @@ namespace
     // Measured with a 5.00 V rail only; the rail dependence is not compensated yet.
     constexpr float kFrontEndGain = 0.18974f;
     constexpr float kFrontEndOffsetV = 4.973f;
+    constexpr float kBatteryVoltageCalibrationOffsetV = -0.0947f;
 
     constexpr float kCellLowShutdownV = 7.4f; // 2S pack voltage threshold
     constexpr float kCellFloorV = 6.4f;       // log-only warning during ShutDown
@@ -72,11 +81,6 @@ namespace
     constexpr int kVcc_ADC_Pin = 35; // 5 V rail monitor
 #define USE_RGB_STATUS 0
 #endif
-
-    // 5 V rail divider, to get it more precise,
-    // measure the actual resistor values:
-    // 396.6k (top) / 55.49k (bottom), about 8.15:1.
-    constexpr float kVccDividerRatio = (396600.0f + 55490.0f) / 55490.0f;
 
     constexpr uint32_t kPowerGoodSampleMs = 1000UL; // PWR_Good sample interval
 
@@ -239,7 +243,7 @@ namespace
      */
     void setBuck(bool enabled)
     {
-        digitalWrite(kBuckEnablePin, enabled ? LOW : HIGH);
+        digitalWrite(kBuckEnablePin, NO_BUCK && enabled ? LOW : HIGH);
     }
 
 #if USE_RGB_STATUS
@@ -339,9 +343,9 @@ namespace
 
     /*********************************************************************
      * Read the averaged calibrated pin voltage in volts
-     * Used for both ADC pins to provide consistent averaged voltage readings.
+     * Used to provide consistent averaged voltage readings.
      * Parameters: pin - ADC GPIO pin to read
-     * Called by: readBatteryVoltage(), readVccVoltage(), and logAdc()
+     * Called by: readBatteryVoltage() and logAdc()
      * Returns: float - averaged calibrated pin voltage in volts
      */
     float readPinVolts(int pin)
@@ -356,6 +360,12 @@ namespace
         return (totalMv / static_cast<float>(kAdcSamples)) / 1000.0f;
     }
 
+    float batteryVoltageFromPin(float pinVoltage)
+    {
+        return pinVoltage / kFrontEndGain + kFrontEndOffsetV +
+               kBatteryVoltageCalibrationOffsetV;
+    }
+
     /*********************************************************************
      * Parameters: none
      * Called by: batteryLow() and checkBatteryFloor()
@@ -366,34 +376,18 @@ namespace
 #if SIMULATE_BATTERY
         return kSimulatedBatteryV;
 #else
-        return readPinVolts(kBattery_ADC_Pin) / kFrontEndGain + kFrontEndOffsetV;
+        return batteryVoltageFromPin(readPinVolts(kBattery_ADC_Pin));
 #endif
     }
 
-    /*********************************************************************
-     * Parameters: none
-     * Called by: batteryLow(), checkBatteryFloor(), and updateController()
-     * Returns: float - 5 V rail voltage in volts. Logged only; not yet used to compensate
-     * the battery reading. The compensation is necessary for consistent readings
-     * between the UPS-generated 5 V rail and the USB-supplied 5 V rail.
-     */
-    float readVccVoltage()
-    {
-#if SIMULATE_BATTERY
-        return 5.0f;
-#else
-        return readPinVolts(kVcc_ADC_Pin) * kVccDividerRatio;
-#endif
-    }
-
-#if ADC_LOG
+#if ADC_LOG || CAL_ADC
 
     /*********************************************************************
      * Log the ADC readings at regular intervals
-     * Called while Idle to print the averaged mV at both ADC pins plus the
-     * derived pack and rail voltages.
+     * Prints the averaged battery ADC pin voltage and derived pack voltage
+     * while Idle or in calibration mode.
      * Parameters: now - current millisecond timestamp
-     * Called by: updateController()
+     * Called by: updateController() or loop()
      * Returns: void
      */
     void logAdc(uint32_t now)
@@ -405,12 +399,9 @@ namespace
         lastAdcLogAt = now;
 
         const float batPinV = readPinVolts(kBattery_ADC_Pin);
-        const float vccPinV = readPinVolts(kVcc_ADC_Pin);
-        Serial.printf("[%lu ms] ADC pin: Bat=%.1f mV  Vcc=%.1f mV | Vbat=%.3f V  Vcc=%.3f V\n",
+        Serial.printf("[%lu ms] ADC pin: Bat=%.1f mV | Vbat=%.3f V\n",
                       static_cast<unsigned long>(now), batPinV * 1000.0f,
-                      vccPinV * 1000.0f,
-                      batPinV / kFrontEndGain + kFrontEndOffsetV,
-                      vccPinV * kVccDividerRatio);
+                      batteryVoltageFromPin(batPinV));
     }
 #endif
 
@@ -430,8 +421,8 @@ namespace
 
         const float vBat = readBatteryVoltage();
 #if DEBUG_PRINT
-        Serial.printf("[%lu ms] Battery: %.2f V  Vcc: %.3f V\n",
-                      static_cast<unsigned long>(now), vBat, readVccVoltage());
+        Serial.printf("[%lu ms] Battery: %.2f V\n",
+                      static_cast<unsigned long>(now), vBat);
 #endif
         lowVoltageReads = (vBat < kCellLowShutdownV)
                               ? static_cast<uint8_t>(lowVoltageReads + 1)
@@ -456,8 +447,8 @@ namespace
 
         const float vBat = readBatteryVoltage();
 #if DEBUG_PRINT
-        Serial.printf("[%lu ms] Battery: %.2f V  Vcc: %.3f V\n",
-                      static_cast<unsigned long>(now), vBat, readVccVoltage());
+        Serial.printf("[%lu ms] Battery: %.2f V\n",
+                      static_cast<unsigned long>(now), vBat);
 #endif
         batteryBelowFloor = vBat < kCellFloorV;
         if (batteryBelowFloor && !floorWarned)
@@ -636,7 +627,7 @@ void setup()
     pinMode(kPi3v3SensePin, INPUT_PULLUP);
     pinMode(kPowerGoodPin, INPUT_PULLDOWN);
 
-#if !SIMULATE_BATTERY || ADC_LOG
+#if !SIMULATE_BATTERY || ADC_LOG || CAL_ADC
     pinMode(kBattery_ADC_Pin, INPUT);
     pinMode(kVcc_ADC_Pin, INPUT);
     analogReadResolution(12);
@@ -645,12 +636,16 @@ void setup()
     analogSetPinAttenuation(kVcc_ADC_Pin, ADC_0db);
 #endif
 
+#if CAL_ADC
+    Serial.println("ADC calibration mode: state machine stopped, buck off");
+#else
     // Sample the initial state of the Pi 3.3V sense pin to see if the Pi is running or not
     const bool pi3v3Present = digitalRead(kPi3v3SensePin) == HIGH;
     Serial.printf("Startup sample: 3V3_sense=%s\n",
                   pi3v3Present ? "high" : "low");
 
     enterState(State::BootWaitForPower, millis());
+#endif
 }
 
 /*********************************************************************
@@ -667,5 +662,16 @@ void loop()
         return;
     }
 
+#if CAL_ADC
+    static uint32_t lastStatusToggleAt = 0;
+    const uint32_t now = millis();
+    if (elapsed(now, lastStatusToggleAt, 1000UL))
+    {
+        lastStatusToggleAt = now;
+        setStatus(!statusOutput);
+    }
+    logAdc(now);
+#else
     updateController(millis()); // Update the controller with the current time in milliseconds
+#endif
 }
