@@ -9,17 +9,17 @@
 #define DEBUG_MODE 1
 
 // Set to 0 to disable the buck converter at all times; 1 allows normal control
-#define NO_BUCK 0
+#define NO_BUCK 1
 
 // Set to 1 to measure the ADC inputs without running the state machine
-#define CAL_ADC 1
+#define CAL_ADC 0
 
 // Set to 0 to silence the state/voltage debug output on the serial port.
 #define DEBUG_PRINT 1
 
-// Set to 1 to print the raw ADC pin voltages once per second while in Idle,
-// for calibrating the front end. Works with SIMULATE_BATTERY on or off.
-#define ADC_LOG 1
+// Use the existing 5 V rail divider for testing; set to 0 after changing it to
+// the 1.1 MOhm / 56 kOhm divider for 12 V mains monitoring.
+#define MAINS_TEST_5V 0
 
 // Set to 1 to skip the ADC and use a fixed battery voltage (for boards
 // without the cell-window front end, e.g. an ESP32 NodeMCU). Set it below
@@ -39,6 +39,17 @@ namespace
     constexpr float kFrontEndOffsetV = 4.973f;
     constexpr float kBatteryVoltageCalibrationOffsetV = -0.0947f;
 
+#if MAINS_TEST_5V
+    constexpr float kMainsDividerTopOhms = 390000.0f;
+    constexpr bool kMainsShutdownEnabled = false;
+#else
+    constexpr float kMainsDividerTopOhms = 1100000.0f;
+    constexpr bool kMainsShutdownEnabled = true;
+#endif
+    constexpr float kMainsDividerBottomOhms = 56000.0f;
+    constexpr float kMainsLowShutdownV = 10.0f;
+    constexpr uint32_t kMainsSampleIntervalMs = 5000UL;
+
     constexpr float kCellLowShutdownV = 7.4f; // 2S pack voltage threshold
     constexpr float kCellFloorV = 6.4f;       // log-only warning during ShutDown
     constexpr uint8_t kLowVoltageConfirmReads = 3;
@@ -54,7 +65,7 @@ namespace
     constexpr int kBuckEnablePin = 7;
     constexpr int kStatusPin = 3;
     constexpr int kBattery_ADC_Pin = 0;
-    constexpr int kVcc_ADC_Pin = 1; // 5 V rail monitor
+    constexpr int kMains_ADC_Pin = 1; // 12 V mains monitor
     // Waveshare ESP32-C3 Zero has on-board WS2812 RGB LED. Shows the state in
     // colour with the same flash pattern as the Status LED.
     constexpr int kRgbLedPin = 10;
@@ -68,7 +79,7 @@ namespace
     constexpr int kBuckEnablePin = 7;
     constexpr int kStatusPin = 3;
     constexpr int kBattery_ADC_Pin = 0;
-    constexpr int kVcc_ADC_Pin = 1; // 5 V rail monitor
+    constexpr int kMains_ADC_Pin = 1; // 12 V mains monitor
 #define USE_RGB_STATUS 0
 #else
     // ESP32 WROOM32 breadboard test pin map
@@ -78,11 +89,12 @@ namespace
     constexpr int kBuckEnablePin = 25;
     constexpr int kStatusPin = 17;
     constexpr int kBattery_ADC_Pin = 34;
-    constexpr int kVcc_ADC_Pin = 35; // 5 V rail monitor
+    constexpr int kMains_ADC_Pin = 35; // 12 V mains monitor
 #define USE_RGB_STATUS 0
 #endif
 
     constexpr uint32_t kPowerGoodSampleMs = 1000UL; // PWR_Good sample interval
+    constexpr uint32_t kPowerGoodRecoveryStableMs = 5000UL;
 
 #if DEBUG_MODE
     constexpr uint32_t kGracePeriodMs = 1UL * 10UL * 1000UL;      // 10s during testing
@@ -109,11 +121,16 @@ namespace
     State state = State::BootWaitForPower; // Initial state
     uint32_t stateStartedAt = 0;
     uint32_t lastBatteryCheckAt = 0;
+    uint32_t lastMainsSampleAt = 0;
+    uint32_t powerGoodHighSince = 0;
     uint8_t lowVoltageReads = 0;
     uint32_t lastAdcLogAt = 0;
+    float mainsVoltage = 0.0f;
+    bool mainsVoltageSampled = false;
     bool floorWarned = false;
     bool batteryBelowFloor = false;
     bool hardwareConfigured = false;
+    bool powerGoodHighTiming = false;
     bool powerReturnedDuringShutdown = false;
     bool statusOutput = false;
     State statusState = State::BootWaitForPower;
@@ -150,7 +167,7 @@ namespace
             kBuckEnablePin,
             kStatusPin,
             kBattery_ADC_Pin,
-            kVcc_ADC_Pin,
+            kMains_ADC_Pin,
         };
 
         for (size_t i = 0; i < pins.size(); ++i)
@@ -215,6 +232,14 @@ namespace
         lowVoltageReads = 0;
         floorWarned = false;
         batteryBelowFloor = false;
+        if (next == State::Recovery)
+        {
+            mainsVoltageSampled = false;
+        }
+        if (next == State::Grace)
+        {
+            powerGoodHighTiming = false;
+        }
 #if DEBUG_PRINT
         Serial.printf("[%lu ms] State: %s\n", static_cast<unsigned long>(now),
                       stateName(next));
@@ -231,6 +256,13 @@ namespace
     void enterGrace(uint32_t now)
     {
         enterState(State::Grace, now);
+    }
+
+    void beginShutdown(uint32_t now)
+    {
+        digitalWrite(kRequestShutdownPin, HIGH);
+        powerReturnedDuringShutdown = false;
+        enterState(State::Shutdown, now);
     }
 
     /*********************************************************************
@@ -345,7 +377,7 @@ namespace
      * Read the averaged calibrated pin voltage in volts
      * Used to provide consistent averaged voltage readings.
      * Parameters: pin - ADC GPIO pin to read
-     * Called by: readBatteryVoltage() and logAdc()
+     * Called by: readBatteryVoltage(), readMainsVoltage(), and logAdc()
      * Returns: float - averaged calibrated pin voltage in volts
      */
     float readPinVolts(int pin)
@@ -366,6 +398,13 @@ namespace
                kBatteryVoltageCalibrationOffsetV;
     }
 
+    float readMainsVoltage()
+    {
+        const float pinVoltage = readPinVolts(kMains_ADC_Pin);
+        return pinVoltage * (kMainsDividerTopOhms + kMainsDividerBottomOhms) /
+               kMainsDividerBottomOhms;
+    }
+
     /*********************************************************************
      * Parameters: none
      * Called by: batteryLow() and checkBatteryFloor()
@@ -380,12 +419,38 @@ namespace
 #endif
     }
 
-#if ADC_LOG || CAL_ADC
+    void updateMainsVoltage(uint32_t now)
+    {
+        if (mainsVoltageSampled &&
+            !elapsed(now, lastMainsSampleAt, kMainsSampleIntervalMs))
+        {
+            return;
+        }
+
+        lastMainsSampleAt = now;
+        mainsVoltage = readMainsVoltage();
+        mainsVoltageSampled = true;
+#if DEBUG_PRINT
+        if (state == State::Idle || state == State::Grace)
+        {
+            const float cellVoltage = readBatteryVoltage();
+            Serial.printf("[%lu ms] Cell: %.2f V | Input: %.2f V\n",
+                          static_cast<unsigned long>(now), cellVoltage, mainsVoltage);
+        }
+        else
+        {
+            Serial.printf("[%lu ms] Input: %.2f V\n",
+                          static_cast<unsigned long>(now), mainsVoltage);
+        }
+#endif
+    }
+
+#if CAL_ADC
 
     /*********************************************************************
      * Log the ADC readings at regular intervals
      * Prints the averaged battery ADC pin voltage and derived pack voltage
-     * while Idle or in calibration mode.
+     * in calibration mode.
      * Parameters: now - current millisecond timestamp
      * Called by: updateController() or loop()
      * Returns: void
@@ -496,20 +561,25 @@ namespace
     {
         const bool powerGood = readPowerGood(now);
 
+        if (state == State::Idle || state == State::Grace ||
+            state == State::Recovery)
+        {
+            updateMainsVoltage(now);
+        }
+
+#if DEBUG_PRINT
+        static uint32_t lastStateLogAt = 0;
+        if (elapsed(now, lastStateLogAt, 1000UL))
+        {
+            lastStateLogAt = now;
+            Serial.printf("[%lu ms] State: %s\n", static_cast<unsigned long>(now),
+                          stateName(state));
+        }
+#endif
+
         switch (state)
         {
         case State::BootWaitForPower:
-#if DEBUG_PRINT
-        {
-            static uint32_t lastWaitingLogAt = 0;
-            if (!powerGood && elapsed(now, lastWaitingLogAt, 1000UL))
-            {
-                lastWaitingLogAt = now;
-                Serial.printf("[%lu ms] BootWaitForPower: PWR_Good GPIO%d is low\n",
-                              static_cast<unsigned long>(now), kPowerGoodPin);
-            }
-        }
-#endif
             if (powerGood)
             {
                 // Power has become good, proceed with startup sequence.
@@ -532,10 +602,12 @@ namespace
             break;
 
         case State::Idle:
-#if ADC_LOG
-            logAdc(now);
-#endif
-            if (!powerGood)
+            if (kMainsShutdownEnabled && mainsVoltageSampled &&
+                mainsVoltage < kMainsLowShutdownV)
+            {
+                beginShutdown(now);
+            }
+            else if (!powerGood)
             {
                 // Power has been lost while idle, enter grace period.
                 enterGrace(now);
@@ -547,16 +619,37 @@ namespace
             // or when we deem it to be a serious power outage when the period expires.
             // We also start the powerdown sequence immediately if the battery voltage
             // remains low for the configured confirmation period.
-            if (powerGood)
+            if (kMainsShutdownEnabled && mainsVoltageSampled &&
+                mainsVoltage < kMainsLowShutdownV)
             {
-                enterState(State::Idle, now);
+                beginShutdown(now);
             }
-            else if (elapsed(now, stateStartedAt, kGracePeriodMs) ||
-                     batteryLow(now))
+            else
             {
-                digitalWrite(kRequestShutdownPin, HIGH);
-                powerReturnedDuringShutdown = false;
-                enterState(State::Shutdown, now);
+                if (powerGood)
+                {
+                    if (!powerGoodHighTiming)
+                    {
+                        powerGoodHighTiming = true;
+                        powerGoodHighSince = now;
+                    }
+                    else if (elapsed(now, powerGoodHighSince,
+                                     kPowerGoodRecoveryStableMs))
+                    {
+                        enterState(State::Idle, now);
+                        break;
+                    }
+                }
+                else
+                {
+                    powerGoodHighTiming = false;
+                }
+
+                if (elapsed(now, stateStartedAt, kGracePeriodMs) ||
+                    batteryLow(now))
+                {
+                    beginShutdown(now);
+                }
             }
             break;
 
@@ -581,9 +674,11 @@ namespace
             // In the recovery state, we give time for the Pi to be completely power-less
             // and wait for main power to stabilize after the shutdown.
             // After that we can safely resume the normal UPS operation.
-            if ((powerReturnedDuringShutdown &&
+            if ((!kMainsShutdownEnabled ||
+                 (mainsVoltageSampled && mainsVoltage >= kMainsLowShutdownV)) &&
+                ((powerReturnedDuringShutdown &&
                  elapsed(now, stateStartedAt, kPowerInterruptionMs)) ||
-                (!powerReturnedDuringShutdown && powerGood))
+                 (!powerReturnedDuringShutdown && powerGood)))
             {
                 digitalWrite(kRequestShutdownPin, LOW);
                 setBuck(true);
@@ -625,15 +720,15 @@ void setup()
     digitalWrite(kStatusPin, LOW);
     pinMode(kStatusPin, OUTPUT);
     pinMode(kPi3v3SensePin, INPUT_PULLUP);
-    pinMode(kPowerGoodPin, INPUT_PULLDOWN);
+    pinMode(kPowerGoodPin, INPUT);
 
-#if !SIMULATE_BATTERY || ADC_LOG || CAL_ADC
-    pinMode(kBattery_ADC_Pin, INPUT);
-    pinMode(kVcc_ADC_Pin, INPUT);
+    pinMode(kMains_ADC_Pin, INPUT);
     analogReadResolution(12);
-    // 0 dB for the low-level front-end output; re-check the range on each chip
+    analogSetPinAttenuation(kMains_ADC_Pin, ADC_0db);
+
+#if !SIMULATE_BATTERY || CAL_ADC
+    pinMode(kBattery_ADC_Pin, INPUT);
     analogSetPinAttenuation(kBattery_ADC_Pin, ADC_0db);
-    analogSetPinAttenuation(kVcc_ADC_Pin, ADC_0db);
 #endif
 
 #if CAL_ADC

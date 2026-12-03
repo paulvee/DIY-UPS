@@ -18,18 +18,18 @@ DIY UPS project aimed primarily at Raspberry Pi models. This repository contains
 | --- | --- | --- | --- | --- |
 | `3V3_sense` | Input | 6 | 27 | Active-low; low indicates the Pi's 3.3 V rail is down and its shutdown is complete. Internal pull-up enabled. |
 | `Request_shutdown` | Output | 5 | 16 | Active-high; assert high to request Pi shutdown and hold high throughout shutdown. Clear low before the next buck enable. Initialized low. |
-| `PWR_Good` | Input | 4 | 26 | Active-high; high means 12 V is available, low means main power is lost. Sampled once per second; internal pull-down enabled. |
+| `PWR_Good` | Input | 4 | 26 | Active-high; high means 12 V is available, low means main power is lost. The external R27 27k/R28 10k divider produces about 3.24 V at 12 V and 2.99 V at 11.08 V; R29 10k is in series with the ESP input. Sampled once per second with the internal pull disabled so it does not load the divider. |
 | `EN` (`Buck_EN`) | Output | 7 | 25 | Logically active-high enable of the buck. Hardware: the GPIO drives an N-MOSFET (Q13, AO3400A) that pulls the buck EN low, with a 100K pull-up to +5 V, so the GPIO is active-low and a gate pull-up to 3.3 V keeps the buck off while the controller boots. |
 | `Status` | Output | 3 | 17 | Active-high drive for the PCB status LED (D11). |
 | `RGB LED` | Output | 10 | - | On-board WS2812 of the Waveshare ESP32-C3 Zero, driven with `neopixelWrite`. Same flash pattern as `Status`, with a colour per state: red for Idle (and the startup flash), green for Grace, blue for ShutDown and yellow for Recovery, at low brightness. Enabled only for the Waveshare environment. |
-| `ADC` (`V_Bat`) | Input | 0 | 34 | 2S cell voltage through a level-shift front end (Q12, Q14) that maps 5.5 V to 102 mV and 8.6 V to 689 mV. Linear fit of 32 measured points at a 5.00 V supply (R50 = 20K): gain 0.18974, offset 4.973 V. Averaged over 32 samples, with a 1 ms delay per sample. A -0.0947 V calibration offset is currently applied. 0 dB attenuation. No rail-voltage compensation is currently applied; any future compensation will use an incoming 12 V measurement. A 1 µF ceramic capacitor at the pin was used in bench testing. |
-| `V_Vcc` | Input | 1 | 35 | 5 V rail through a 390k/56k divider (measured 396.6k/55.49k, about 8.15:1). A 1 µF ceramic filter capacitor at the pin was used in bench testing. Not currently displayed; reserved for the planned incoming 12 V measurement. |
+| `ADC` (`V_Bat`) | Input | 0 | 34 | 2S cell voltage through a level-shift front end (Q12, Q14) that maps 5.5 V to 102 mV and 8.6 V to 689 mV. Linear fit of 32 measured points at a 5.00 V supply (R50 = 20K): gain 0.18974, offset 4.973 V. Averaged over 32 samples, with a 1 ms delay per sample. A -0.0947 V calibration offset is currently applied. 0 dB attenuation. No rail-voltage compensation is applied; the separate mains monitor is used for supply supervision. A 1 µF ceramic capacitor at the pin was used in bench testing. |
+| `ADC` (`V_Mains`) | Input | 1 | 35 | With `MAINS_TEST_5V=1`, monitors the 5 V rail through the existing 390k/56k divider. With `MAINS_TEST_5V=0`, monitor 12 V through a 1.1M upper / 56k lower divider; connect 12 V through 1.1M to the pin, and 56k from the pin to ground. That produces about 0.581 V at 12 V. Both modes average 32 samples with a 1 ms delay per sample and use 0 dB attenuation. Checked every 5 seconds in Idle, Grace, and Recovery; a 1 µF ceramic filter capacitor at the pin was used in bench testing. |
 
 The pin numbers are set in `src/main.cpp`; the C3 numbers are noted in the comments. GPIO2 is a strapping pin on the C3 and is left unused. The PCB uses the generic C3 configuration and its status LED; it does not use the Waveshare RGB LED.
 
 ## State Machine
 
-The firmware is a non-blocking state machine. State changes are printed on the serial port only when the state actually changes. `PWR_Good` is sampled once per second and held between samples, so contact bounce and noise are ignored.
+The firmware is a non-blocking state machine. The current state is printed once per second. `PWR_Good` is sampled once per second and held between samples; after entering Grace, it must remain high for 5 seconds before returning to Idle. The monitored input is averaged over 32 ADC samples and checked every 5 seconds.
 
 ### Power-up
 
@@ -37,11 +37,11 @@ At cold startup, sample `3V3_sense` and initialize `Request_shutdown` low and th
 
 ### Idle
 
-Monitor `PWR_Good`. When it goes low, enter Grace. Flash Status for 0.5 seconds once every 5 seconds.
+Monitor `PWR_Good` and the input voltage. A low `PWR_Good` normally enters Grace. With `MAINS_TEST_5V=0`, a measured input below 10.0 V immediately asserts `Request_shutdown` and enters ShutDown. This cutoff is disabled in 5 V test mode. Flash Status for 0.5 seconds once every 5 seconds.
 
 ### Grace
 
-Start a 3-minute timer. If `PWR_Good` returns high, return to Idle. If the timer expires, or the cell voltage is below 7.4 V for 3 consecutive 1-second readings, set `Request_shutdown` high and enter ShutDown. The battery voltage is printed once per second. Flash Status for 0.5 seconds once every 2 seconds.
+Start a 3-minute timer. If `PWR_Good` stays high for 5 seconds, return to Idle; with `MAINS_TEST_5V=0`, this also requires an input of at least 10.0 V. In that production mode, an input below 10.0 V immediately asserts `Request_shutdown` and enters ShutDown, bypassing the remaining Grace period. Otherwise, if the timer expires or the cell voltage is below 7.4 V for 3 consecutive 1-second readings, set `Request_shutdown` high and enter ShutDown. Cell and input voltages are printed together every 5 seconds. Flash Status for 0.5 seconds once every 2 seconds.
 
 ### ShutDown
 
@@ -53,7 +53,7 @@ While the buck regulator is enabled, flash Status 0.5 seconds on and 0.5 seconds
 
 ### Recovery (power-up after ShutDown)
 
-If `PWR_Good` returned during ShutDown, wait at least 2 seconds after disabling the buck, clear `Request_shutdown` low, then enable the buck and enter Idle so the Pi sees a definite power interruption. If power did not return during ShutDown, remain here until `PWR_Good` is high, clear `Request_shutdown` low, then enable the buck and enter Idle. While waiting, flash Status 0.5 seconds on and 0.5 seconds off.
+If `PWR_Good` returned during ShutDown, wait at least 2 seconds after disabling the buck; otherwise, remain here until `PWR_Good` is high. With `MAINS_TEST_5V=0`, also keep the buck off until the measured input is at least 10.0 V. Then clear `Request_shutdown` low, enable the buck, and enter Idle. While waiting, flash Status 0.5 seconds on and 0.5 seconds off.
 
 ## Watchdog
 
@@ -65,12 +65,12 @@ Other reset causes, including the ESP32 framework's interrupt watchdog, can stil
 
 These settings in `src/main.cpp` are for bench testing and must be restored for the real hardware:
 
-- `CAL_ADC` is 1: the state machine does not run, the buck is held off regardless of `NO_BUCK`, and the shutdown request stays low. The status LED toggles every second, and the battery ADC pin voltage and calculated battery voltage are printed once per second. It works regardless of `ADC_LOG` and `SIMULATE_BATTERY`. Power the controller and measurement front end externally while the buck is off. Set `CAL_ADC` to 0 to resume the state machine.
+- `CAL_ADC` is 1: the state machine does not run, the buck is held off regardless of `NO_BUCK`, and the shutdown request stays low. The status LED toggles every second, and the battery ADC pin voltage and calculated battery voltage are printed once per second. It works regardless of `SIMULATE_BATTERY`. Power the controller and measurement front end externally while the buck is off. Set `CAL_ADC` to 0 to resume the state machine.
 - `NO_BUCK` is 0: the buck remains disabled even when the state machine requests it. Set it to 1 to allow normal buck control. This setting is independent of `DEBUG_MODE`.
-- `ADC_LOG` is 1: in Idle, the averaged raw mV at the battery ADC pin and the derived pack voltage are printed once per second, for calibrating the front end. It works with `SIMULATE_BATTERY` on or off. Set it to 0 to silence it.
+- `MAINS_TEST_5V` is 1: use the existing 5 V rail and 390k/56k divider, display cell and input voltages together every 5 seconds, and disable the 10 V cutoff and Recovery interlock. After replacing the 390k resistor with 1.1M and connecting the 12 V input, set it to 0 to activate 12 V monitoring and shutdown protection.
 - `SIMULATE_BATTERY` is 0: the controller uses the real front-end ADC reading for battery decisions. Set it to 1 to use the fixed battery voltage (`kSimulatedBatteryV`, 7.8 V); set the simulated voltage below 7.4 V to test the low-voltage exit from Grace.
 - The Grace period and the ShutDown watchdog are both 10 s instead of 3 min and 4 min.
-- `DEBUG_PRINT` is 1: startup, state transitions and battery readings are printed. While waiting for `PWR_Good` at boot, a message is also printed once per second so it can be seen after the USB terminal connects. Set it to 0 to silence these debug messages.
+- `DEBUG_PRINT` is 1: startup, periodic state, mains-voltage, and battery readings are printed. Set it to 0 to silence these debug messages.
 
 ## Bench Results
 
@@ -81,7 +81,7 @@ These settings in `src/main.cpp` are for bench testing and must be restored for 
 
 ## Open Details
 
-- Measure the front-end dependence on the 5 V rail (sweep the supply, e.g. 4.8, 5.0, 5.2 V) and decide whether to use the `V_Vcc` reading to compensate the battery voltage. Verify the C3 ADC range over the operating range.
+- Verify the mains-divider measurement against a multimeter, especially around the 10.0 V shutdown threshold, and confirm the ADC pin remains within its range.
 - Re-measure the ADC front end on the PCB, including drift with temperature, and verify the 7.4 V threshold against a multimeter.
 - Review ADC pin voltages and protection during startup and supply loss, including with the battery connected and the C3 unpowered.
 - Decide whether the 6.4 V floor should disable the buck instead of only logging.
