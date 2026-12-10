@@ -3,7 +3,7 @@
 #include <array>
 #include <cstdint>
 
-#define VERSION "1.0.0"
+#define VERSION "1.1.0"
 
 // Set to 0 to disable debug mode for testing with normal timings
 #define DEBUG_MODE 0
@@ -23,6 +23,9 @@
 #define SIMULATE_BATTERY 0
 constexpr float kSimulatedBatteryV = 7.8f;
 
+// The unnamed namespace below keeps these constants, variables, and functions
+// local to this source file. It avoids name conflicts with symbols in other files
+// while keeping the UPS implementation private to main.cpp.
 namespace
 {
     constexpr int kAdcSamples = 32; // Samples averaged per battery measurement
@@ -30,7 +33,7 @@ namespace
     // Cell window front end (R50 = 20K), least-squares fit of 32 measured points
     // at a 5.00 V supply (8.6 V -> 689 mV ... 5.5 V -> 102 mV).
     // V_adc = Gain * (V_bat - Offset). Max error about 13 mV on the pack voltage.
-    // Measured with a 5.00 V rail only; the rail dependence is not compensated yet.
+
     constexpr float kFrontEndGain = 0.18974f;
     constexpr float kFrontEndOffsetV = 4.973f;
     constexpr float kBatteryVoltageCalibrationOffsetV = -0.0947f;
@@ -228,6 +231,12 @@ namespace
         enterState(State::Grace, now);
     }
 
+    /*********************************************************************
+     * Enter the beginShutdown state while running on battery power.
+     * Parameters: now - current millisecond timestamp
+     * Called by: updateController()
+     * Returns: void
+     */
     void beginShutdown(uint32_t now)
     {
         digitalWrite(kRequestShutdownPin, HIGH);
@@ -235,6 +244,7 @@ namespace
     }
 
     /*********************************************************************
+     * SetBuck
      * EN is driven through an N-MOSFET that pulls the buck EN low, so the GPIO
      * is active-low for the buck. The gate pull-up keeps the buck off while the
      * controller boots.
@@ -513,7 +523,7 @@ namespace
         updateMainsVoltage(now);
         const bool mainsAvailable = mainsVoltageSampled && mainsAvailableTiming;
         const bool mainsStable = mainsAvailable &&
-                                elapsed(now, mainsAvailableSince, kMainsRecoveryStableMs);
+                                 elapsed(now, mainsAvailableSince, kMainsRecoveryStableMs);
 
         switch (state)
         {
@@ -598,6 +608,8 @@ namespace
 void setup()
 {
     Serial.begin(115200);
+    delay(100); // Give some time for the serial port to initialize
+    Serial.printf("DIY UPS Controller v%s\n", VERSION);
 #if DEBUG_PRINT
     Serial.println("Startup: setup entered");
 #endif

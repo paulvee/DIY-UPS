@@ -56,7 +56,7 @@ The cells continue to supply voltage to the rest of the circuit, including the E
 
 ## Watchdog
 
-The controller loop is not registered with the ESP32 task watchdog, to avoid a loop-watchdog reboot interrupting power to the Pi. A hung loop is an accepted risk: it may leave the UPS unable to respond to power loss or a low battery. The independent buck UVLO remains the battery-protection backstop, but cannot provide a clean Pi shutdown.
+The controller loop is not registered with the ESP32 task watchdog, to avoid a loop-watchdog reboot interrupting power to the Pi. A hung loop is an accepted risk: it may leave the UPS unable to respond to power loss or a low battery. The independent buck UVLO and the HY2120 remain the battery-protection backstop, but cannot provide a clean Pi shutdown.
 
 Other reset causes, including the ESP32 framework's interrupt watchdog, can still reboot the controller. The gate pull-up and startup sequence turn the buck off during a reset, interrupting Pi power. This is separate from the ShutDown state timeout described above, which remains enabled.
 
