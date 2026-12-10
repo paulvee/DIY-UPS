@@ -5,8 +5,8 @@
 
 #define VERSION "1.0.0"
 
-// Set to 0 to disable debug mode for testing
-#define DEBUG_MODE 1
+// Set to 0 to disable debug mode for testing with normal timings
+#define DEBUG_MODE 0
 
 // Set to 0 to disable the buck converter at all times; 1 allows normal control
 #define NO_BUCK 1
@@ -16,10 +16,6 @@
 
 // Set to 0 to silence the state/voltage debug output on the serial port.
 #define DEBUG_PRINT 1
-
-// Use the existing 5 V rail divider for testing; set to 0 after changing it to
-// the 1.1 MOhm / 56 kOhm divider for 12 V mains monitoring.
-#define MAINS_TEST_5V 0
 
 // Set to 1 to skip the ADC and use a fixed battery voltage (for boards
 // without the cell-window front end, e.g. an ESP32 NodeMCU). Set it below
@@ -39,29 +35,21 @@ namespace
     constexpr float kFrontEndOffsetV = 4.973f;
     constexpr float kBatteryVoltageCalibrationOffsetV = -0.0947f;
 
-#if MAINS_TEST_5V
-    constexpr float kMainsDividerTopOhms = 390000.0f;
-    constexpr bool kMainsShutdownEnabled = false;
-#else
     constexpr float kMainsDividerTopOhms = 1100000.0f;
-    constexpr bool kMainsShutdownEnabled = true;
-#endif
     constexpr float kMainsDividerBottomOhms = 56000.0f;
-    constexpr float kMainsLowShutdownV = 10.0f;
-    constexpr uint32_t kMainsSampleIntervalMs = 5000UL;
+    constexpr float kMainsAvailableV = 10.0f;
+    constexpr uint32_t kMainsSampleIntervalMs = 1000UL;
+    constexpr uint32_t kMainsRecoveryStableMs = 5000UL;
 
-    constexpr float kCellLowShutdownV = 7.4f; // 2S pack voltage threshold
-    constexpr float kCellFloorV = 6.4f;       // log-only warning during ShutDown
+    constexpr float kCellLowShutdownV = 7.0f; // 2S pack voltage threshold
+    constexpr float kCellFloorV = 6.4f;       // buck-off floor during ShutDown
     constexpr uint8_t kLowVoltageConfirmReads = 3;
     constexpr uint32_t kBatteryCheckIntervalMs = 1000UL;
-
-    constexpr int kUnassignedPin = -1;
 
 #if defined(UPS_BOARD_ESP32C3_WAVESHARE) && CONFIG_IDF_TARGET_ESP32C3
     // Waveshare ESP32-C3 Zero pin map
     constexpr int kPi3v3SensePin = 6;
     constexpr int kRequestShutdownPin = 5;
-    constexpr int kPowerGoodPin = 4;
     constexpr int kBuckEnablePin = 7;
     constexpr int kStatusPin = 3;
     constexpr int kBattery_ADC_Pin = 0;
@@ -75,7 +63,6 @@ namespace
     // ESP32-C3 Mini Generic pin map
     constexpr int kPi3v3SensePin = 6;
     constexpr int kRequestShutdownPin = 5;
-    constexpr int kPowerGoodPin = 4;
     constexpr int kBuckEnablePin = 7;
     constexpr int kStatusPin = 3;
     constexpr int kBattery_ADC_Pin = 0;
@@ -85,7 +72,6 @@ namespace
     // ESP32 WROOM32 breadboard test pin map
     constexpr int kPi3v3SensePin = 27;
     constexpr int kRequestShutdownPin = 16;
-    constexpr int kPowerGoodPin = 26;
     constexpr int kBuckEnablePin = 25;
     constexpr int kStatusPin = 17;
     constexpr int kBattery_ADC_Pin = 34;
@@ -93,14 +79,9 @@ namespace
 #define USE_RGB_STATUS 0
 #endif
 
-    constexpr uint32_t kPowerGoodSampleMs = 1000UL; // PWR_Good sample interval
-    constexpr uint32_t kPowerGoodRecoveryStableMs = 5000UL;
-
 #if DEBUG_MODE
-    constexpr uint32_t kGracePeriodMs = 1UL * 10UL * 1000UL;      // 10s during testing
     constexpr uint32_t kShutdownWatchdogMs = 1UL * 10UL * 1000UL; // 10s during testing
 #else
-    constexpr uint32_t kGracePeriodMs = 3UL * 60UL * 1000UL;      // 3min
     constexpr uint32_t kShutdownWatchdogMs = 4UL * 60UL * 1000UL; // 4min
 #endif
 
@@ -122,7 +103,7 @@ namespace
     uint32_t stateStartedAt = 0;
     uint32_t lastBatteryCheckAt = 0;
     uint32_t lastMainsSampleAt = 0;
-    uint32_t powerGoodHighSince = 0;
+    uint32_t mainsAvailableSince = 0;
     uint8_t lowVoltageReads = 0;
     uint32_t lastAdcLogAt = 0;
     float mainsVoltage = 0.0f;
@@ -130,14 +111,13 @@ namespace
     bool floorWarned = false;
     bool batteryBelowFloor = false;
     bool hardwareConfigured = false;
-    bool powerGoodHighTiming = false;
-    bool powerReturnedDuringShutdown = false;
+    bool mainsAvailableTiming = false;
     bool statusOutput = false;
     State statusState = State::BootWaitForPower;
 
     /*********************************************************************
      * Check if a certain duration has elapsed since a given timestamp
-     * Called by: logAdc(), batteryLow(), checkBatteryFloor(), readPowerGood(),
+     * Called by: logAdc(), batteryLow(), checkBatteryFloor(), updateMainsVoltage(),
      * and updateController()
      * Parameters: now - current timestamp; since - earlier timestamp;
      * duration - interval to compare
@@ -160,10 +140,9 @@ namespace
      */
     bool pinsAreConfigured()
     {
-        constexpr std::array<int, 7> pins = {
+        constexpr std::array<int, 6> pins = {
             kPi3v3SensePin,
             kRequestShutdownPin,
-            kPowerGoodPin,
             kBuckEnablePin,
             kStatusPin,
             kBattery_ADC_Pin,
@@ -232,14 +211,6 @@ namespace
         lowVoltageReads = 0;
         floorWarned = false;
         batteryBelowFloor = false;
-        if (next == State::Recovery)
-        {
-            mainsVoltageSampled = false;
-        }
-        if (next == State::Grace)
-        {
-            powerGoodHighTiming = false;
-        }
 #if DEBUG_PRINT
         Serial.printf("[%lu ms] State: %s\n", static_cast<unsigned long>(now),
                       stateName(next));
@@ -247,8 +218,7 @@ namespace
     }
 
     /*********************************************************************
-     * Enter the Grace state, which is a temporary state bridging main power
-     * glitches before we start the shutdown process
+     * Enter the Grace state while running on battery power.
      * Parameters: now - current millisecond timestamp
      * Called by: updateController()
      * Returns: void
@@ -261,7 +231,6 @@ namespace
     void beginShutdown(uint32_t now)
     {
         digitalWrite(kRequestShutdownPin, HIGH);
-        powerReturnedDuringShutdown = false;
         enterState(State::Shutdown, now);
     }
 
@@ -430,6 +399,15 @@ namespace
         lastMainsSampleAt = now;
         mainsVoltage = readMainsVoltage();
         mainsVoltageSampled = true;
+        if (mainsVoltage < kMainsAvailableV)
+        {
+            mainsAvailableTiming = false;
+        }
+        else if (!mainsAvailableTiming)
+        {
+            mainsAvailableTiming = true;
+            mainsAvailableSince = now;
+        }
 #if DEBUG_PRINT
         if (state == State::Idle || state == State::Grace)
         {
@@ -464,9 +442,10 @@ namespace
         lastAdcLogAt = now;
 
         const float batPinV = readPinVolts(kBattery_ADC_Pin);
-        Serial.printf("[%lu ms] ADC pin: Bat=%.1f mV | Vbat=%.3f V\n",
+        const float inputV = readMainsVoltage();
+        Serial.printf("[%lu ms] ADC pin: Bat=%.1f mV | Vbat=%.3f V | Input=%.3f V\n",
                       static_cast<unsigned long>(now), batPinV * 1000.0f,
-                      batteryVoltageFromPin(batPinV));
+                      batteryVoltageFromPin(batPinV), inputV);
     }
 #endif
 
@@ -496,7 +475,7 @@ namespace
     }
 
     /*********************************************************************
-     * Log-only for now: warn once per ShutDown when the pack
+     * Warn once per ShutDown and disable the buck when the pack
      * drops below the floor.
      * Parameters: now - current millisecond timestamp
      * Called by: updateController(), while in the Shutdown state
@@ -522,31 +501,10 @@ namespace
             Serial.printf("[%lu ms] WARNING: battery %.2f V below %.2f V floor\n",
                           static_cast<unsigned long>(now), vBat, kCellFloorV);
         }
-    }
-
-    /*********************************************************************
-     * PWR_Good is an indication of the presence of the main power supply.
-     * Hi is pwr_good, low indicates a loss of main power.
-     * It is sampled once per kPowerGoodSampleMs; the last sample is held
-     * in between, so contact bounce or noise between samples is ignored.
-     *
-     * Returns: bool - true if main power is present, false otherwise
-     * Parameters: now - current millisecond timestamp
-     * Called by: updateController()
-     */
-    bool readPowerGood(uint32_t now)
-    {
-        static bool sample = false;
-        static uint32_t sampledAt = 0;
-        static bool sampled = false;
-
-        if (!sampled || elapsed(now, sampledAt, kPowerGoodSampleMs))
+        if (batteryBelowFloor)
         {
-            sample = digitalRead(kPowerGoodPin) == HIGH;
-            sampledAt = now;
-            sampled = true;
+            setBuck(false);
         }
-        return sample;
     }
 
     /*********************************************************************
@@ -559,13 +517,10 @@ namespace
      */
     void updateController(uint32_t now)
     {
-        const bool powerGood = readPowerGood(now);
-
-        if (state == State::Idle || state == State::Grace ||
-            state == State::Recovery)
-        {
-            updateMainsVoltage(now);
-        }
+        updateMainsVoltage(now);
+        const bool mainsAvailable = mainsVoltageSampled && mainsAvailableTiming;
+        const bool mainsStable = mainsAvailable &&
+                                elapsed(now, mainsAvailableSince, kMainsRecoveryStableMs);
 
 #if DEBUG_PRINT
         static uint32_t lastStateLogAt = 0;
@@ -580,7 +535,7 @@ namespace
         switch (state)
         {
         case State::BootWaitForPower:
-            if (powerGood)
+            if (mainsStable)
             {
                 // Power has become good, proceed with startup sequence.
                 // Power the Pi by enabling the buck converter.
@@ -590,7 +545,7 @@ namespace
             break;
 
         case State::StartupFlash:
-            if (!powerGood)
+            if (!mainsAvailable)
             {
                 // Power has been lost during startup flash, enter grace period.
                 enterGrace(now);
@@ -602,12 +557,7 @@ namespace
             break;
 
         case State::Idle:
-            if (kMainsShutdownEnabled && mainsVoltageSampled &&
-                mainsVoltage < kMainsLowShutdownV)
-            {
-                beginShutdown(now);
-            }
-            else if (!powerGood)
+            if (!mainsAvailable)
             {
                 // Power has been lost while idle, enter grace period.
                 enterGrace(now);
@@ -615,53 +565,21 @@ namespace
             break;
 
         case State::Grace:
-            // In the grace period, wait for power to return when it was a temporary glitch
-            // or when we deem it to be a serious power outage when the period expires.
-            // We also start the powerdown sequence immediately if the battery voltage
-            // remains low for the configured confirmation period.
-            if (kMainsShutdownEnabled && mainsVoltageSampled &&
-                mainsVoltage < kMainsLowShutdownV)
+            if (batteryLow(now))
             {
                 beginShutdown(now);
             }
-            else
+            else if (mainsStable)
             {
-                if (powerGood)
-                {
-                    if (!powerGoodHighTiming)
-                    {
-                        powerGoodHighTiming = true;
-                        powerGoodHighSince = now;
-                    }
-                    else if (elapsed(now, powerGoodHighSince,
-                                     kPowerGoodRecoveryStableMs))
-                    {
-                        enterState(State::Idle, now);
-                        break;
-                    }
-                }
-                else
-                {
-                    powerGoodHighTiming = false;
-                }
-
-                if (elapsed(now, stateStartedAt, kGracePeriodMs) ||
-                    batteryLow(now))
-                {
-                    beginShutdown(now);
-                }
+                enterState(State::Idle, now);
             }
             break;
 
         case State::Shutdown:
             // In the shutdown state, we wait for the Pi to power down (3V3 indicator) or
             // for the watchdog period to expire.
-            // In the shutdown state, also monitor power status and battery floor.
+            // In the shutdown state, also monitor the battery floor.
             checkBatteryFloor(now);
-            if (powerGood)
-            {
-                powerReturnedDuringShutdown = true;
-            }
             if (digitalRead(kPi3v3SensePin) == LOW ||
                 elapsed(now, stateStartedAt, kShutdownWatchdogMs))
             {
@@ -674,11 +592,7 @@ namespace
             // In the recovery state, we give time for the Pi to be completely power-less
             // and wait for main power to stabilize after the shutdown.
             // After that we can safely resume the normal UPS operation.
-            if ((!kMainsShutdownEnabled ||
-                 (mainsVoltageSampled && mainsVoltage >= kMainsLowShutdownV)) &&
-                ((powerReturnedDuringShutdown &&
-                 elapsed(now, stateStartedAt, kPowerInterruptionMs)) ||
-                 (!powerReturnedDuringShutdown && powerGood)))
+            if (mainsStable && elapsed(now, stateStartedAt, kPowerInterruptionMs))
             {
                 digitalWrite(kRequestShutdownPin, LOW);
                 setBuck(true);
@@ -708,7 +622,7 @@ void setup()
     if (!pinsAreConfigured())
     {
         Serial.println(
-            "ERROR: Assign seven unique GPIO pins in src/main.cpp before use.");
+            "ERROR: Assign six unique GPIO pins in src/main.cpp before use.");
         return;
     }
     hardwareConfigured = true;
@@ -720,8 +634,6 @@ void setup()
     digitalWrite(kStatusPin, LOW);
     pinMode(kStatusPin, OUTPUT);
     pinMode(kPi3v3SensePin, INPUT_PULLUP);
-    pinMode(kPowerGoodPin, INPUT);
-
     pinMode(kMains_ADC_Pin, INPUT);
     analogReadResolution(12);
     analogSetPinAttenuation(kMains_ADC_Pin, ADC_0db);
