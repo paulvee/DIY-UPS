@@ -409,17 +409,10 @@ namespace
             mainsAvailableSince = now;
         }
 #if DEBUG_PRINT
-        if (state == State::Idle || state == State::Grace)
-        {
-            const float cellVoltage = readBatteryVoltage();
-            Serial.printf("[%lu ms] Cell: %.2f V | Input: %.2f V\n",
-                          static_cast<unsigned long>(now), cellVoltage, mainsVoltage);
-        }
-        else
-        {
-            Serial.printf("[%lu ms] Input: %.2f V\n",
-                          static_cast<unsigned long>(now), mainsVoltage);
-        }
+        const float cellVoltage = readBatteryVoltage();
+        Serial.printf("[%lu ms] State: %s | Input: %.2f V | Cell: %.2f V\n",
+                      static_cast<unsigned long>(now), stateName(state),
+                      mainsVoltage, cellVoltage);
 #endif
     }
 
@@ -521,16 +514,6 @@ namespace
         const bool mainsAvailable = mainsVoltageSampled && mainsAvailableTiming;
         const bool mainsStable = mainsAvailable &&
                                 elapsed(now, mainsAvailableSince, kMainsRecoveryStableMs);
-
-#if DEBUG_PRINT
-        static uint32_t lastStateLogAt = 0;
-        if (elapsed(now, lastStateLogAt, 1000UL))
-        {
-            lastStateLogAt = now;
-            Serial.printf("[%lu ms] State: %s\n", static_cast<unsigned long>(now),
-                          stateName(state));
-        }
-#endif
 
         switch (state)
         {
