@@ -43,6 +43,7 @@ namespace
     constexpr float kMainsAvailableV = 10.0f;
     constexpr uint32_t kMainsSampleIntervalMs = 1000UL;
     constexpr uint32_t kMainsRecoveryStableMs = 5000UL;
+    constexpr uint32_t kStartupStatusDelayMs = 2000UL;
 
     constexpr float kCellLowShutdownV = 7.0f; // 2S pack voltage threshold
     constexpr float kCellFloorV = 6.4f;       // buck-off floor during ShutDown
@@ -214,10 +215,6 @@ namespace
         lowVoltageReads = 0;
         floorWarned = false;
         batteryBelowFloor = false;
-#if DEBUG_PRINT
-        Serial.printf("[%lu ms] State: %s\n", static_cast<unsigned long>(now),
-                      stateName(next));
-#endif
     }
 
     /*********************************************************************
@@ -419,10 +416,22 @@ namespace
             mainsAvailableSince = now;
         }
 #if DEBUG_PRINT
+        static bool startupStatusPrinted = false;
         const float cellVoltage = readBatteryVoltage();
-        Serial.printf("[%lu ms] State: %s | Input: %.2f V | Cell: %.2f V\n",
-                      static_cast<unsigned long>(now), stateName(state),
-                      mainsVoltage, cellVoltage);
+        if (!startupStatusPrinted &&
+            elapsed(now, 0, kStartupStatusDelayMs))
+        {
+            startupStatusPrinted = true;
+            Serial.print("\r\n\r\n");
+            Serial.printf("DIY UPS Controller v%s", VERSION);
+            Serial.print("\r\n\r\n");
+        }
+        else if (startupStatusPrinted)
+        {
+            Serial.printf("[%lu ms] State: %s | Input: %.2f V | Cell: %.2f V\n",
+                          static_cast<unsigned long>(now), stateName(state),
+                          mainsVoltage, cellVoltage);
+        }
 #endif
     }
 
@@ -608,8 +617,6 @@ namespace
 void setup()
 {
     Serial.begin(115200);
-    delay(100); // Give some time for the serial port to initialize
-    Serial.printf("DIY UPS Controller v%s\n", VERSION);
 #if DEBUG_PRINT
     Serial.println("Startup: setup entered");
 #endif
