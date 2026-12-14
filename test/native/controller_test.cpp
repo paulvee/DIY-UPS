@@ -19,7 +19,8 @@ uint32_t analogReadMilliVolts(int pin)
                             ? inputVoltage * kMainsDividerBottomOhms /
                                   (kMainsDividerTopOhms + kMainsDividerBottomOhms)
                             : (packVoltage - kFrontEndOffsetV -
-                               kBatteryVoltageCalibrationOffsetV) * kFrontEndGain;
+                               kBatteryVoltageCalibrationOffsetV) *
+                                  kFrontEndGain;
     return static_cast<uint32_t>(std::lround(volts * 1000.0f));
 }
 void analogReadResolution(int) {}
@@ -93,9 +94,9 @@ int main()
     assert(state == State::Shutdown);
     assert(pinLevels[kRequestShutdownPin] == HIGH);
 
-    packVoltage = 6.3f;
+    packVoltage = 6.9f;
     tick(707000);
-    assert(pinLevels[kBuckEnablePin] == HIGH);
+    assert(pinLevels[kBuckEnablePin] == LOW);
     packVoltage = 8.0f;
 
     inputVoltage = 12.0f;
@@ -128,4 +129,67 @@ int main()
     tick(726000);
     assert(pinLevels[kBuckEnablePin] == HIGH);
     assert(pinReads[4] == 0);
+
+    // Power returns during shutdown, but the Pi never signals completion.
+    pinLevels[kPi3v3SensePin] = HIGH;
+    inputVoltage = 0.0f;
+    packVoltage = 6.9f;
+    setBuck(true);
+    enterGrace(800000);
+    tick(801000);
+    tick(802000);
+    tick(803000);
+    assert(state == State::Shutdown);
+    assert(pinLevels[kRequestShutdownPin] == HIGH);
+    inputVoltage = 12.0f;
+    for (uint32_t t = 804000; t <= 809000; t += 1000)
+        tick(t);
+    tick(1042999);
+    assert(state == State::Shutdown);
+    assert(pinLevels[kBuckEnablePin] == LOW);
+    tick(1043000);
+    assert(state == State::Recovery);
+    assert(pinLevels[kBuckEnablePin] == HIGH);
+    assert(pinLevels[kRequestShutdownPin] == HIGH);
+    tick(1044999);
+    assert(state == State::Recovery);
+    tick(1045000);
+    assert(state == State::Idle);
+    assert(pinLevels[kBuckEnablePin] == LOW);
+    assert(pinLevels[kRequestShutdownPin] == LOW);
+
+    // The battery floor must enter Recovery even if the sense pin stays high.
+    inputVoltage = 0.0f;
+    packVoltage = 6.9f;
+    tick(1100000);
+    tick(1101000);
+    tick(1102000);
+    tick(1103000);
+    assert(state == State::Shutdown);
+    packVoltage = 6.3f;
+    tick(1104000);
+    assert(state == State::Recovery);
+    assert(pinLevels[kBuckEnablePin] == HIGH);
+    assert(pinLevels[kRequestShutdownPin] == HIGH);
+    tick(1110000);
+    assert(state == State::Recovery);
+    inputVoltage = 12.0f;
+    for (uint32_t t = 1111000; t <= 1115000; t += 1000)
+        tick(t);
+    assert(state == State::Recovery);
+    tick(1116000);
+    assert(state == State::Idle);
+    assert(pinLevels[kBuckEnablePin] == LOW);
+    assert(pinLevels[kRequestShutdownPin] == LOW);
+
+    // Timeout arithmetic remains valid when millis() wraps around.
+    inputVoltage = 0.0f;
+    packVoltage = 6.9f;
+    const uint32_t shutdownStart = UINT32_MAX - 1000U;
+    beginShutdown(shutdownStart);
+    tick(shutdownStart + kShutdownWatchdogMs - 1U);
+    assert(state == State::Shutdown);
+    tick(shutdownStart + kShutdownWatchdogMs);
+    assert(state == State::Recovery);
+    assert(pinLevels[kBuckEnablePin] == HIGH);
 }

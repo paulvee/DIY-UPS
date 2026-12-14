@@ -112,8 +112,6 @@ namespace
     uint32_t lastAdcLogAt = 0;
     float mainsVoltage = 0.0f;
     bool mainsVoltageSampled = false;
-    bool floorWarned = false;
-    bool batteryBelowFloor = false;
     bool hardwareConfigured = false;
     bool mainsAvailableTiming = false;
     bool statusOutput = false;
@@ -213,8 +211,6 @@ namespace
         stateStartedAt = now;
         lastBatteryCheckAt = now;
         lowVoltageReads = 0;
-        floorWarned = false;
-        batteryBelowFloor = false;
     }
 
     /*********************************************************************
@@ -340,7 +336,7 @@ namespace
             on = stateElapsed % 1000UL < 500UL;
             break;
         case State::Shutdown:
-            on = batteryBelowFloor || stateElapsed % 1000UL < 500UL;
+            on = stateElapsed % 1000UL < 500UL;
             break;
         case State::BootWaitForPower:
             break;
@@ -428,8 +424,8 @@ namespace
         }
         else if (startupStatusPrinted)
         {
-            Serial.printf("[%lu ms] State: %s | Input: %.2f V | Cell: %.2f V\n",
-                          static_cast<unsigned long>(now), stateName(state),
+            Serial.printf("[%lu s] State: %s | Input: %.2f V | Cell: %.2f V\n",
+                          static_cast<unsigned long>(now / 1000UL), stateName(state),
                           mainsVoltage, cellVoltage);
         }
 #endif
@@ -455,8 +451,8 @@ namespace
 
         const float batPinV = readPinVolts(kBattery_ADC_Pin);
         const float inputV = readMainsVoltage();
-        Serial.printf("[%lu ms] ADC pin: Bat=%.1f mV | Vbat=%.3f V | Input=%.3f V\n",
-                      static_cast<unsigned long>(now), batPinV * 1000.0f,
+        Serial.printf("[%lu s] ADC pin: Bat=%.1f mV | Vbat=%.3f V | Input=%.3f V\n",
+                      static_cast<unsigned long>(now / 1000UL), batPinV * 1000.0f,
                       batteryVoltageFromPin(batPinV), inputV);
     }
 #endif
@@ -476,10 +472,6 @@ namespace
         lastBatteryCheckAt = now;
 
         const float vBat = readBatteryVoltage();
-#if DEBUG_PRINT
-        Serial.printf("[%lu ms] Battery: %.2f V\n",
-                      static_cast<unsigned long>(now), vBat);
-#endif
         lowVoltageReads = (vBat < kCellLowShutdownV)
                               ? static_cast<uint8_t>(lowVoltageReads + 1)
                               : 0;
@@ -487,36 +479,27 @@ namespace
     }
 
     /*********************************************************************
-     * Warn once per ShutDown and disable the buck when the pack
-     * drops below the floor.
+     * Warn when the pack drops below the floor.
      * Parameters: now - current millisecond timestamp
      * Called by: updateController(), while in the Shutdown state
-     * Returns: void
+     * Returns: bool - true when the pack is below the floor
      */
-    void checkBatteryFloor(uint32_t now)
+    bool checkBatteryFloor(uint32_t now)
     {
         if (!elapsed(now, lastBatteryCheckAt, kBatteryCheckIntervalMs))
         {
-            return;
+            return false;
         }
         lastBatteryCheckAt = now;
 
         const float vBat = readBatteryVoltage();
-#if DEBUG_PRINT
-        Serial.printf("[%lu ms] Battery: %.2f V\n",
-                      static_cast<unsigned long>(now), vBat);
-#endif
-        batteryBelowFloor = vBat < kCellFloorV;
-        if (batteryBelowFloor && !floorWarned)
+        if (vBat < kCellFloorV)
         {
-            floorWarned = true;
-            Serial.printf("[%lu ms] WARNING: battery %.2f V below %.2f V floor\n",
-                          static_cast<unsigned long>(now), vBat, kCellFloorV);
+            Serial.printf("[%lu s] WARNING: battery %.2f V below %.2f V floor\n",
+                          static_cast<unsigned long>(now / 1000UL), vBat, kCellFloorV);
+            return true;
         }
-        if (batteryBelowFloor)
-        {
-            setBuck(false);
-        }
+        return false;
     }
 
     /*********************************************************************
@@ -578,13 +561,17 @@ namespace
             break;
 
         case State::Shutdown:
-            // In the shutdown state, we wait for the Pi to power down (3V3 indicator) or
-            // for the watchdog period to expire.
-            // In the shutdown state, also monitor the battery floor.
-            checkBatteryFloor(now);
-            if (digitalRead(kPi3v3SensePin) == LOW ||
+            // End shutdown when the Pi is down, the battery reaches its floor,
+            // or the shutdown watchdog expires.
+            if (checkBatteryFloor(now) ||
+                digitalRead(kPi3v3SensePin) == LOW ||
                 elapsed(now, stateStartedAt, kShutdownWatchdogMs))
             {
+                if (elapsed(now, stateStartedAt, kShutdownWatchdogMs))
+                {
+                    Serial.printf("[%lu s] WARNING: shutdown watchdog expired\n",
+                                  static_cast<unsigned long>(now / 1000UL));
+                }
                 setBuck(false);
                 enterState(State::Recovery, now);
             }

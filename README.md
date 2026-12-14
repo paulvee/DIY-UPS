@@ -45,9 +45,9 @@ If the 12V is gone or is below the cell voltage, we automatically switch to batt
 
 ### ShutDown
 
-Start a 4-minute watchdog timer. Keep `Request_shutdown` high; it is a command, not a feedback signal. Detect shutdown completion when `3V3_sense` goes low. On a device without a PMIC, use a separate pulled-up GPIO that is dropped low at shutdown completion. When completion is detected, or the watchdog expires first, disable the buck and enter the Recovery state.
+Start a 4-minute watchdog timer. Keep `Request_shutdown` high; it is a command, not a feedback signal. Detect shutdown completion when `3V3_sense` goes low. On a device without a PMIC, use a separate pulled-up GPIO that is dropped low at shutdown completion. When completion is detected, the battery falls below 6.4 V, or the watchdog expires, disable the buck and enter the Recovery state. A watchdog expiry prints a warning. Restored input power alone does not interrupt the shutdown; it waits for one of these conditions.
 
-While in ShutDown, the battery voltage is printed once per second. If it falls below 6.4 V, a warning is printed and the buck is turned off to have enough energy remaining for another cycle. Flash Status 0.5 seconds on and 0.5 seconds off while the battery is at or above 6.4 V; keep it on without flashing while the battery is below 6.4 V.
+While in ShutDown, the battery voltage is printed once per second. If it falls below 6.4 V, a warning is printed and the buck is turned off to have enough energy remaining for another cycle. Flash Status 0.5 seconds on and 0.5 seconds off.
 
 ### Recovery (power-up after ShutDown)
 
