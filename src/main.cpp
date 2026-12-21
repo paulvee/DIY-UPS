@@ -6,7 +6,7 @@
 #define VERSION "1.1.0"
 
 // Set to 0 to disable debug mode for testing with normal timings
-#define DEBUG_MODE 0
+#define DEBUG_MODE 1
 
 // Set to 0 to disable the buck converter at all times; 1 allows normal control
 #define NO_BUCK 1
@@ -52,7 +52,7 @@ namespace
 
 #if defined(UPS_BOARD_ESP32C3_WAVESHARE) && CONFIG_IDF_TARGET_ESP32C3
     // Waveshare ESP32-C3 Zero pin map
-    constexpr int kPi3v3SensePin = 6;
+    constexpr int kShutdownOkPin = 6;
     constexpr int kRequestShutdownPin = 5;
     constexpr int kBuckEnablePin = 7;
     constexpr int kStatusPin = 3;
@@ -65,7 +65,7 @@ namespace
 
 #elif CONFIG_IDF_TARGET_ESP32C3
     // ESP32-C3 Mini Generic pin map
-    constexpr int kPi3v3SensePin = 6;
+    constexpr int kShutdownOkPin = 6;
     constexpr int kRequestShutdownPin = 5;
     constexpr int kBuckEnablePin = 7;
     constexpr int kStatusPin = 3;
@@ -74,7 +74,7 @@ namespace
 #define USE_RGB_STATUS 0
 #else
     // ESP32 WROOM32 breadboard test pin map
-    constexpr int kPi3v3SensePin = 27;
+    constexpr int kShutdownOkPin = 27;
     constexpr int kRequestShutdownPin = 16;
     constexpr int kBuckEnablePin = 25;
     constexpr int kStatusPin = 17;
@@ -85,18 +85,24 @@ namespace
 
 #if DEBUG_MODE
     constexpr uint32_t kShutdownWatchdogMs = 1UL * 10UL * 1000UL; // 10s during testing
+    // Maximum time on battery before requesting shutdown
+    constexpr uint32_t kGracePeriodMs = 1UL * 10UL * 1000UL; // 10s during testing
 #else
     constexpr uint32_t kShutdownWatchdogMs = 4UL * 60UL * 1000UL; // 4min
+    // Maximum time on battery before requesting shutdown
+    constexpr uint32_t kGracePeriodMs = 5UL * 60UL * 1000UL; // 5min
 #endif
 
     constexpr uint32_t kPowerInterruptionMs = 2000UL; // 2s, to be verified on real Pi
     constexpr uint32_t kStartupFlashMs = 6000UL;      // 6s
+    constexpr uint32_t kBootReadyMarginMs = 5000UL;
+    constexpr uint32_t kBootWatchdogMs = 2UL * 60UL * 1000UL;
 
     // State machine for UPS operation
     enum class State : uint8_t
     {
         BootWaitForPower,
-        StartupFlash,
+        Booting,
         Idle,
         Grace,
         Shutdown,
@@ -116,6 +122,30 @@ namespace
     bool mainsAvailableTiming = false;
     bool statusOutput = false;
     State statusState = State::BootWaitForPower;
+    bool bootReadyTiming = false;
+    bool bootLowBatteryConfirmed = false;
+    uint32_t bootReadySince = 0;
+    portMUX_TYPE shutdownOkMux = portMUX_INITIALIZER_UNLOCKED;
+    volatile bool shutdownRequestActive = false;
+    volatile bool shutdownOkReceived = false;
+
+    void IRAM_ATTR onShutdownOk()
+    {
+        portENTER_CRITICAL_ISR(&shutdownOkMux);
+        if (shutdownRequestActive)
+        {
+            shutdownOkReceived = true;
+        }
+        portEXIT_CRITICAL_ISR(&shutdownOkMux);
+    }
+
+    bool shutdownOkPending()
+    {
+        portENTER_CRITICAL(&shutdownOkMux);
+        const bool received = shutdownOkReceived;
+        portEXIT_CRITICAL(&shutdownOkMux);
+        return received;
+    }
 
     /*********************************************************************
      * Check if a certain duration has elapsed since a given timestamp
@@ -143,7 +173,7 @@ namespace
     bool pinsAreConfigured()
     {
         constexpr std::array<int, 6> pins = {
-            kPi3v3SensePin,
+            kShutdownOkPin,
             kRequestShutdownPin,
             kBuckEnablePin,
             kStatusPin,
@@ -181,8 +211,8 @@ namespace
         {
         case State::BootWaitForPower:
             return "BootWaitForPower";
-        case State::StartupFlash:
-            return "StartupFlash";
+        case State::Booting:
+            return "Booting";
         case State::Idle:
             return "Idle";
         case State::Grace:
@@ -224,6 +254,13 @@ namespace
         enterState(State::Grace, now);
     }
 
+    void enterBooting(uint32_t now)
+    {
+        bootReadyTiming = false;
+        bootLowBatteryConfirmed = false;
+        enterState(State::Booting, now);
+    }
+
     /*********************************************************************
      * Enter the beginShutdown state while running on battery power.
      * Parameters: now - current millisecond timestamp
@@ -232,7 +269,11 @@ namespace
      */
     void beginShutdown(uint32_t now)
     {
-        digitalWrite(kRequestShutdownPin, HIGH);
+        portENTER_CRITICAL(&shutdownOkMux);
+        shutdownOkReceived = false;
+        digitalWrite(kRequestShutdownPin, LOW);
+        shutdownRequestActive = true;
+        portEXIT_CRITICAL(&shutdownOkMux);
         enterState(State::Shutdown, now);
     }
 
@@ -265,7 +306,7 @@ namespace
         r = g = b = 0;
         switch (s)
         {
-        case State::StartupFlash:
+        case State::Booting:
         case State::Idle:
             r = kLevel; // red
             break;
@@ -322,9 +363,10 @@ namespace
 
         switch (state)
         {
-        case State::StartupFlash:
-            on = stateElapsed < kStartupFlashMs &&
-                 ((stateElapsed / 1000UL) % 2UL == 0UL);
+        case State::Booting:
+            on = stateElapsed < kStartupFlashMs
+                     ? ((stateElapsed / 1000UL) % 2UL == 0UL)
+                     : stateElapsed % 5000UL < 500UL;
             break;
         case State::Idle:
             on = stateElapsed % 5000UL < 500UL;
@@ -525,19 +567,57 @@ namespace
                 // Power has become good, proceed with startup sequence.
                 // Power the Pi by enabling the buck converter.
                 setBuck(true);
-                enterState(State::StartupFlash, now);
+                enterBooting(now);
             }
             break;
 
-        case State::StartupFlash:
-            if (!mainsAvailable)
+        case State::Booting:
+            if (mainsAvailable)
             {
-                // Power has been lost during startup flash, enter grace period.
-                enterGrace(now);
+                lowVoltageReads = 0;
+                lastBatteryCheckAt = now;
+                bootLowBatteryConfirmed = false;
             }
-            else if (elapsed(now, stateStartedAt, kStartupFlashMs))
+            else if (batteryLow(now))
             {
-                enterState(State::Idle, now);
+                bootLowBatteryConfirmed = true;
+            }
+
+            if (digitalRead(kRequestShutdownPin) == HIGH)
+            {
+                if (!bootReadyTiming)
+                {
+                    bootReadyTiming = true;
+                    bootReadySince = now;
+                }
+            }
+            else
+            {
+                bootReadyTiming = false;
+            }
+            if ((bootReadyTiming && elapsed(now, bootReadySince, kBootReadyMarginMs)) ||
+                elapsed(now, stateStartedAt, kBootWatchdogMs))
+            {
+                if (elapsed(now, stateStartedAt, kBootWatchdogMs) &&
+                    !(bootReadyTiming && elapsed(now, bootReadySince, kBootReadyMarginMs)))
+                {
+                    Serial.printf("[%lu s] WARNING: boot watchdog expired\n",
+                                  static_cast<unsigned long>(now / 1000UL));
+                }
+                if (mainsAvailable)
+                {
+                    enterState(State::Idle, now);
+                }
+                else if (bootLowBatteryConfirmed)
+                {
+                    Serial.printf("[%lu s] Low battery during boot; requesting shutdown\n",
+                                  static_cast<unsigned long>(now / 1000UL));
+                    beginShutdown(now);
+                }
+                else
+                {
+                    enterGrace(now);
+                }
             }
             break;
 
@@ -558,13 +638,21 @@ namespace
             {
                 enterState(State::Idle, now);
             }
+            else if (elapsed(now, stateStartedAt, kGracePeriodMs))
+            {
+#if DEBUG_PRINT
+                Serial.printf("[%lu s] Grace period expired; requesting shutdown\n",
+                              static_cast<unsigned long>(now / 1000UL));
+#endif
+                beginShutdown(now);
+            }
             break;
 
         case State::Shutdown:
             // End shutdown when the Pi is down, the battery reaches its floor,
             // or the shutdown watchdog expires.
             if (checkBatteryFloor(now) ||
-                digitalRead(kPi3v3SensePin) == LOW ||
+                shutdownOkPending() ||
                 elapsed(now, stateStartedAt, kShutdownWatchdogMs))
             {
                 if (elapsed(now, stateStartedAt, kShutdownWatchdogMs))
@@ -583,9 +671,13 @@ namespace
             // After that we can safely resume the normal UPS operation.
             if (mainsStable && elapsed(now, stateStartedAt, kPowerInterruptionMs))
             {
-                digitalWrite(kRequestShutdownPin, LOW);
+                portENTER_CRITICAL(&shutdownOkMux);
+                shutdownRequestActive = false;
+                digitalWrite(kRequestShutdownPin, HIGH);
+                shutdownOkReceived = false;
+                portEXIT_CRITICAL(&shutdownOkMux);
                 setBuck(true);
-                enterState(State::Idle, now);
+                enterBooting(now);
             }
             break;
         }
@@ -616,13 +708,14 @@ void setup()
     }
     hardwareConfigured = true;
 
-    digitalWrite(kRequestShutdownPin, LOW);
-    pinMode(kRequestShutdownPin, OUTPUT);
+    digitalWrite(kRequestShutdownPin, HIGH);
+    pinMode(kRequestShutdownPin, OUTPUT_OPEN_DRAIN);
     setBuck(false);
     pinMode(kBuckEnablePin, OUTPUT);
     digitalWrite(kStatusPin, LOW);
     pinMode(kStatusPin, OUTPUT);
-    pinMode(kPi3v3SensePin, INPUT_PULLUP);
+    pinMode(kShutdownOkPin, INPUT_PULLDOWN);
+    attachInterrupt(digitalPinToInterrupt(kShutdownOkPin), onShutdownOk, RISING);
     pinMode(kMains_ADC_Pin, INPUT);
     analogReadResolution(12);
     analogSetPinAttenuation(kMains_ADC_Pin, ADC_0db);
@@ -635,11 +728,6 @@ void setup()
 #if CAL_ADC
     Serial.println("ADC calibration mode: state machine stopped, buck off");
 #else
-    // Sample the initial state of the Pi 3.3V sense pin to see if the Pi is running or not
-    const bool pi3v3Present = digitalRead(kPi3v3SensePin) == HIGH;
-    Serial.printf("Startup sample: 3V3_sense=%s\n",
-                  pi3v3Present ? "high" : "low");
-
     enterState(State::BootWaitForPower, millis());
 #endif
 }

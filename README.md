@@ -16,12 +16,12 @@ DIY UPS project aimed primarily at Raspberry Pi models. This repository contains
 
 | Signal | Direction | C3 GPIO | WROOM32 GPIO (test) | Polarity and meaning |
 | --- | --- | --- | --- | --- |
-| `3V3_sense` | Input | 6 | 27 | Active-low; low indicates the Pi's 3.3 V rail is down and its shutdown is complete. Internal pull-up enabled. |
-| `Request_shutdown` | Output | 5 | 16 | Active-high; assert high to request Pi shutdown and hold high throughout shutdown. Clear low before the next buck enable. Initialized low. |
+| `Shutdown_OK` | Input | 6 | 27 | Active-high shutdown completion pulse from the Pi (75 ms). Rising-edge interrupt; internal pull-down enabled. |
+| `Request_shutdown` | Open-drain output / input | 5 | 16 | Active-low; pull low to request Pi shutdown and hold low throughout shutdown. Release before the next buck enable. During boot, read the released line to detect the Pi GPIO4 pull-up. |
 | `PWR_Good` | Unused | 4 | 26 | The hardware remains fitted, but the firmware does not configure or read this input. The 12 V ADC is used for supply supervision instead. |
 | `EN` (`Buck_EN`) | Output | 7 | 25 | Logically active-high enable of the buck. Hardware: the GPIO drives an N-MOSFET (Q13, AO3400A) that pulls the buck EN low, with a 100K pull-up to +5 V, so the GPIO is active-low and a gate pull-up to 3.3 V keeps the buck off while the controller boots. |
 | `Status` | Output | 3 | 17 | Active-high drive for the PCB status LED (D11). |
-| `RGB LED` | Output | 10 | - | On-board WS2812 of the Waveshare ESP32-C3 Zero, driven with `neopixelWrite`. Same flash pattern as `Status`, with a colour per state: red for Idle (and the startup flash), green for Grace, blue for ShutDown and yellow for Recovery, at low brightness. Enabled only for the Waveshare environment. |
+| `RGB LED` | Output | 10 | - | On-board WS2812 of the Waveshare ESP32-C3 Zero, driven with `neopixelWrite`. Same flash pattern as `Status`, with a colour per state: red for Booting and Idle, green for Grace, blue for ShutDown and yellow for Recovery, at low brightness. Enabled only for the Waveshare environment. |
 | `ADC` (`V_Bat`) | Input | 0 | 34 | 2S cell voltage through a level-shift front end (Q12, Q14) that maps 5.5 V to 102 mV and 8.6 V to 689 mV. Linear fit of 32 measured points at a 5.00 V supply (R50 = 20K): gain 0.18974, offset 4.973 V. Averaged over 32 samples, with a 1 ms delay per sample. A -0.0947 V calibration offset is currently applied. 0 dB attenuation. No rail-voltage compensation is applied; the separate mains monitor is used for supply supervision. A 1 µF ceramic capacitor at the pin was used in bench testing. |
 | `ADC` (`V_Mains`) | Input | 1 | 35 | Measures the 12 V input through a 1.1M upper / 56k lower divider, producing about 0.581 V at 12 V. Readings average 32 samples with a 1 ms delay per sample and use 0 dB attenuation. The input is checked every second in all states; a 1 µF ceramic filter capacitor at the pin was used in bench testing. |
 
@@ -33,7 +33,21 @@ The firmware uses a state machine. The current state is printed once per second.
 
 ### Power-up
 
-At cold startup, sample `3V3_sense` and initialize `Request_shutdown` low and keep the buck off. Wait for the 12 V input to be stable at or above 10.0 V; then enable the buck and flash Status three times, 1 second on and 1 second off. Then enter Idle. If the input falls below 10.0 V during the startup flash, enter Grace because cell charging is compromised.
+At cold startup, release `Request_shutdown` and keep the buck off. Wait for the 12 V input to be stable at or above 10.0 V; then enable the buck and enter Booting.
+
+### Booting
+
+After every buck enable, keep the buck on while the Pi boots. When the released `Request_shutdown` line has been high for 5 seconds, enter Idle if input power is available, or Grace if it is absent. If the line falls low during this margin, the 5-second timer restarts. A 2-minute boot watchdog starts at buck enable and proceeds to Idle or Grace even if the line never rises or the margin is incomplete; it prints a warning. During Booting on battery, check the cell voltage using the same 7.0 V, three-consecutive-read rule as Grace. If low battery is confirmed, finish Booting without cutting power, then request shutdown immediately instead of allowing the Grace period. If input power returns during Booting, clear the low-battery count. Battery protection and buck UVLO can still interrupt power independently. Status flashes three times, 1 second on and 1 second off, then flashes briefly every 5 seconds while booting.
+
+The ready indication relies on Pi GPIO4 not going high prematurely: verify its waveform from buck enable through daemon startup, including the unpowered and reset conditions. A floating or early-high line can be mistaken for readiness.
+
+Boot time varies by Pi model, storage, and software setup. Measure from buck
+enable to GPIO4 becoming high on the actual system, preferably across several
+cold boots. Set `kBootWatchdogMs` longer than the slowest measured boot plus
+the 5-second ready margin and additional safety padding. The current 2-minute
+watchdog is only a starting point: if it expires before boot completes while
+mains is absent, Grace begins and can eventually request shutdown. Recheck the
+Grace and shutdown watchdog settings for the same setup before relying on it.
 
 ### Idle
 
@@ -41,22 +55,20 @@ Monitor the input voltage. A reading below 10.0 V enters Grace; we either lost t
 
 ### Grace
 
-If the 12V is gone or is below the cell voltage, we automatically switch to battery power without a time limit. If the 2S pack voltage is below 7.0 V for 3 consecutive 1-second readings, the cells are getting depleted; set `Request_shutdown` high and enter ShutDown. Return to Idle once the input has been at or above 10.0 V for 5 seconds. Cell and input voltages are printed together every second. Flash Status for 0.5 seconds once every 2 seconds.
+If the 12V is gone or is below the cell voltage, we automatically switch to battery power. If the 2S pack voltage is below 7.0 V for 3 consecutive 1-second readings, or the Grace period reaches 5 minutes, pull `Request_shutdown` low and enter ShutDown. Return to Idle once the input has been at or above 10.0 V for 5 seconds; if power becomes stable exactly when the Grace period expires, return to Idle unless low battery has already been confirmed. Cell and input voltages are printed together every second. Flash Status for 0.5 seconds once every 2 seconds.
 
 ### ShutDown
 
-Start a 4-minute watchdog timer. Keep `Request_shutdown` high; it is a command, not a feedback signal. Detect shutdown completion when `3V3_sense` goes low. On a device without a PMIC, use a separate pulled-up GPIO that is dropped low at shutdown completion. When completion is detected, the battery falls below 6.4 V, or the watchdog expires, disable the buck and enter the Recovery state. A watchdog expiry prints a warning. Restored input power alone does not interrupt the shutdown; it waits for one of these conditions.
-
-While in ShutDown, the battery voltage is printed once per second. If it falls below 6.4 V, a warning is printed and the buck is turned off to have enough energy remaining for another cycle. Flash Status 0.5 seconds on and 0.5 seconds off.
+Start a 4-minute watchdog timer. Keep `Request_shutdown` low; it is a command, not a feedback signal. A rising edge on `Shutdown_OK` is latched by an interrupt only while `Request_shutdown` is asserted, so the Pi's 75 ms pulse can be detected even between controller iterations. The latch is cleared when shutdown is requested. This software gate does not filter noise or verify pulse duration while the request is active. When completion is detected, or the watchdog expires first, disable the buck and enter the Recovery state. While in Shutdown, the battery is printed once per second. If it falls below 6.4V, a warning is printed and the buck is turned off to have enough energy remaining for anoyther cycle. Flash Status 0.5 seconds on and 0.5 seconds off while the battery is at or above 6.4V; keep it on without flashing while the battery is below 6.4V.
 
 ### Recovery (power-up after ShutDown)
 
-Wait at least 2 seconds after disabling the buck and until the input has been at or above 10.0 V for 5 seconds. Then clear `Request_shutdown` low, enable the buck, and enter Idle. Power restored during ShutDown counts toward the 5-second stability period, provided it remains available. While waiting for main power to return, flash Status 0.5 seconds on and 0.5 seconds off.
-The cells continue to supply voltage to the rest of the circuit, including the ESP. When the HY2120 detects a cell voltage at or below 6V, it will disconnect the cells from the rest of the circuit and everything becomes powerless. When the 12V becomes available again, the whole system will go through a power-up sequence and start in Power Up.
+Wait at least 2 seconds after disabling the buck and until the input has been at or above 10.0 V for 5 seconds. Then release `Request_shutdown`, enable the buck, and enter Booting. Power restored during ShutDown counts toward the 5-second stability period, provided it remains available. While waiting for main power to return, flash Status 0.5 seconds on and 0.5 seconds off.
+The cells continue to supply voltage to the rest of the circuit, including the ESP. When the HY2120 detects a cell voltage at or below 5.8V, it will disconnect the cells from the rest of the circuit and everything becomes powerless. When the 12V becomes available again, the whole system will go through a power-up sequence and start in Power Up.
 
 ## Watchdog
 
-The controller loop is not registered with the ESP32 task watchdog, to avoid a loop-watchdog reboot interrupting power to the Pi. A hung loop is an accepted risk: it may leave the UPS unable to respond to power loss or a low battery. The independent buck UVLO and the HY2120 remain the battery-protection backstop, but cannot provide a clean Pi shutdown.
+The controller loop is not registered with the ESP32 task watchdog, to avoid a loop-watchdog reboot interrupting power to the Pi. A hung loop is an accepted risk: it may leave the UPS unable to respond to power loss or a low battery. The HY2120 remains the battery-protection backstop, but cannot provide a clean Pi shutdown.
 
 Other reset causes, including the ESP32 framework's interrupt watchdog, can still reboot the controller. The gate pull-up and startup sequence turn the buck off during a reset, interrupting Pi power. This is separate from the ShutDown state timeout described above, which remains enabled.
 
@@ -64,10 +76,11 @@ Other reset causes, including the ESP32 framework's interrupt watchdog, can stil
 
 These settings in `src/main.cpp` are for bench testing and must be restored for the real hardware:
 
-- `CAL_ADC` is 1: This is used to determine the ADC measurement accuracy using a DMM and calculate the correction factor. The state machine does not run, the buck is held off regardless of `NO_BUCK`, and the shutdown request stays low. The status LED toggles every second, and the battery ADC pin voltage, calculated battery voltage, and input voltage are printed once per second. It works regardless of `SIMULATE_BATTERY`. Power the controller and measurement front end externally while the buck is off. Set `CAL_ADC` to 0 to resume the state machine.
+- `CAL_ADC` is 1: This is used to determine the ADC measurement accuracy using a DMM and calculate the correction factor. The state machine does not run, the buck is held off regardless of `NO_BUCK`, and the shutdown request stays released. The status LED toggles every second, and the battery ADC pin voltage, calculated battery voltage, and input voltage are printed once per second. It works regardless of `SIMULATE_BATTERY`. Power the controller and measurement front end externally while the buck is off. Set `CAL_ADC` to 0 to resume the state machine.
 - `NO_BUCK` is 0: the buck remains disabled even when the state machine requests it. Set it to 1 to allow normal buck control. This setting is independent of `DEBUG_MODE`.
 - `SIMULATE_BATTERY` is 0: the controller uses the real front-end ADC reading for battery decisions. Set it to 1 to use the fixed battery voltage (`kSimulatedBatteryV`, 7.8 V); set the simulated voltage below 7.0 V to test the low-voltage exit from Grace.
-- With `DEBUG_MODE=1`, the ShutDown watchdog is 10 s instead of 4 min. Grace has no time limit in either mode.
+- `kGracePeriodMs` and `kShutdownWatchdogMs` are 10 seconds each with `DEBUG_MODE=1`; normal values are 5 minutes and 4 minutes respectively.
+- `kBootReadyMarginMs` and `kBootWatchdogMs` set the boot margin and watchdog in milliseconds; they apply in both debug and normal modes.
 - `DEBUG_PRINT` is 1: startup, periodic state, mains-voltage, and battery readings are printed. Set it to 0 to silence these debug messages.
 
 ## Bench Results
@@ -85,6 +98,7 @@ These settings in `src/main.cpp` are for bench testing and must be restored for 
 - Review ADC pin voltages and protection during startup and supply loss, including with the battery connected and the C3 unpowered.
 - Verify on real Raspberry Pis (several models) that the 2 s power interruption in Recovery is enough for a clean restart. The 300 ms pulse was verified with an oscilloscope.
 - Confirm the electrical interfaces and the GPIO mapping on the final hardware.
+- Verify that `Shutdown_OK` idles low, that any old pull-up or 3.3 V rail connection is removed, and that the Pi-to-ESP interface is safe when either device is unpowered. Test the 75 ms pulse and buck cutoff on the target hardware.
 - Harden the firmware against hangs and revisit recovery from controller faults without interrupting Pi power.
 
 ## Development
@@ -110,9 +124,37 @@ If the board re-enumerates on a different serial port, restart the monitor with 
 
 The controller stays inactive and prints an error if the configured GPIOs are not six unique pins.
 
+### Passive shutdown signal test
+
+The `shutdown-signal-test` environment is a separate, input-only ESP32-C3
+firmware. It does not run the UPS state machine or drive the request or buck
+pins. Power the Pi independently; resetting or flashing the ESP can otherwise
+interrupt buck power. Disconnect ESP GPIO5 from Pi GPIO4 until this test firmware
+is running, since the normal firmware drives GPIO5 as an output.
+
+Connect Pi GPIO4 to ESP GPIO5 through the series resistor, Pi GPIO17 to ESP
+GPIO6 through its series resistor, and the grounds together. Pi GPIO4 must have
+a pull-up, and GPIO17 must idle low. Verify the interface is safe when either
+device is unpowered.
+
+```sh
+pio run -e shutdown-signal-test -t upload
+pio device monitor -e shutdown-signal-test
+```
+
+Momentarily pull Pi GPIO4 low to request shutdown. The falling edge arms the
+test even after GPIO4 is released; the next rising edge on GPIO6 is reported as
+`Shutdown_OK captured`. An edge before a request is reported as ignored. The
+test then waits for another request. A status message is printed every five
+seconds. It detects the edge, not the pulse width, and latches the request
+unlike the normal firmware's continuously asserted request output. Restore
+the normal firmware before using the UPS.
+
 Run the host-side state-machine test with:
 
 ```sh
 g++ -std=c++17 -DCONFIG_IDF_TARGET_ESP32C3=1 -Itest/native test/native/controller_test.cpp -o /tmp/diy-ups-controller-test
 /tmp/diy-ups-controller-test
+g++ -std=c++17 -Itest/native test/native/shutdown_signal_test.cpp -o /tmp/diy-ups-signal-test
+/tmp/diy-ups-signal-test
 ```
