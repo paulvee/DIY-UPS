@@ -3,7 +3,8 @@
 This repository contains the controller and Raspberry Pi software for the DIY
 UPS:
 
-- [ESP32](ESP32/README.md): controller firmware and hardware documentation.
+- [ESP32](ESP32/README.md): controller firmware.
+- [Hardware](Hardware/): schematics, bill of materials, and datasheets.
 - [RPi](RPi/README.md): Raspberry Pi shutdown service, currently tested on a
   Model 1B.
 
