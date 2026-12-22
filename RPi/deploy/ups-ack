@@ -1,0 +1,16 @@
+#!/bin/sh
+# BCM pin asserted high when the OS reaches final poweroff/halt.
+PIN=17
+
+case "$1" in
+  poweroff|halt)
+    if command -v pinctrl >/dev/null 2>&1 && pinctrl set "$PIN" op dh; then
+      exit 0
+    fi
+    if command -v raspi-gpio >/dev/null 2>&1 && raspi-gpio set "$PIN" op dh; then
+      exit 0
+    fi
+    echo "ups-ack: unable to assert BCM GPIO $PIN (install pinctrl or raspi-gpio)" >&2
+    exit 1
+    ;;
+esac
