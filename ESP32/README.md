@@ -103,7 +103,7 @@ These settings in `src/main.cpp` are for bench testing and must be restored for 
 
 ## Development
 
-From the project directory:
+From the `ESP32` directory:
 
 ```sh
 # PCB ESP32-C3 Mini, no RGB LED (default)
