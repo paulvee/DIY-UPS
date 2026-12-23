@@ -5,8 +5,8 @@ import signal
 import subprocess
 import sys
 import time
-from gpiozero import Button, DigitalOutputDevice
-# install with : sudo apt install -y python3-gpiozero
+from gpiozero import Button, DigitalOutputDevice  # pyright: ignore[reportMissingImports]
+# if required install with : sudo apt install -y python3-gpiozero
 
 CONFIG_PATH = "/etc/ups-daemon.conf"
 ACK_PIN = 17
