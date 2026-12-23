@@ -10,3 +10,5 @@ UPS:
 
 Run PlatformIO commands from the `ESP32` directory and follow the Raspberry Pi
 installation instructions from the `RPi` directory.
+
+The BOM for the V1 prototype in the Hardware section is not up-to-date, use with care!
