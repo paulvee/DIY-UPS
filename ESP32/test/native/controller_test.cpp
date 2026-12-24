@@ -13,7 +13,6 @@ static int pinReads[64] = {};
 static int pinModes[64] = {};
 static void (*interruptHandlers[64])() = {};
 static int interruptModes[64] = {};
-static bool requestLineHigh = false;
 
 void delay(unsigned long) {}
 uint32_t millis() { return clockMs; }
@@ -34,8 +33,6 @@ void digitalWrite(int pin, int value) { pinLevels[pin] = value; }
 int digitalRead(int pin)
 {
     ++pinReads[pin];
-    if (pin == kRequestShutdownPin)
-        return pinLevels[pin] == HIGH && requestLineHigh ? HIGH : LOW;
     return pinLevels[pin];
 }
 int digitalPinToInterrupt(int pin) { return pin; }
@@ -73,10 +70,14 @@ int main()
     assert(pinModes[kRequestShutdownPin] == OUTPUT_OPEN_DRAIN);
     assert(pinLevels[kRequestShutdownPin] == HIGH);
     assert(pinModes[kShutdownOkPin] == INPUT_PULLDOWN);
+    assert(pinModes[kForceShutdownButtonPin] == INPUT_PULLUP);
+    assert(pinLevels[kForceShutdownButtonPin] == HIGH);
     assert(interruptHandlers[kShutdownOkPin] != nullptr);
     assert(interruptModes[kShutdownOkPin] == RISING);
     shutdownOkPulse();
     assert(!shutdownOkPending());
+    tick(0);
+    assert(Serial.output.find("Shutdown_OK received") == std::string::npos);
 
     inputVoltage = 9.0f;
     tick(0);
@@ -86,27 +87,34 @@ int main()
     for (uint32_t t = 7000; t <= 12000; t += 1000)
         tick(t);
     assert(state == State::Booting);
-    requestLineHigh = true;
-    tick(13000);
-    tick(17999);
+    const uint32_t initialBootStart = 12000;
+    assert(pinLevels[kStatusPin] == HIGH);
+    tick(initialBootStart + 500U);
+    assert(pinLevels[kStatusPin] == LOW);
+    tick(initialBootStart + 1000U);
+    assert(pinLevels[kStatusPin] == HIGH);
+    tick(initialBootStart + 1500U);
+    assert(pinLevels[kStatusPin] == LOW);
+    tick(initialBootStart + kBootPeriodMs - 1U);
     assert(state == State::Booting);
-    tick(18000);
+    tick(initialBootStart + kBootPeriodMs);
     assert(state == State::Idle);
 
+    const uint32_t initialBootEnd = initialBootStart + kBootPeriodMs;
     inputVoltage = 9.0f;
-    tick(19000);
+    tick(initialBootEnd + 1000U);
     assert(state == State::Grace);
     inputVoltage = 12.0f;
-    for (uint32_t t = 20000; t <= 24000; t += 1000)
+    for (uint32_t t = initialBootEnd + 2000U; t <= initialBootEnd + 6000U; t += 1000U)
         tick(t);
     assert(state == State::Grace);
-    tick(25000);
+    tick(initialBootEnd + 7000U);
     assert(state == State::Idle);
     inputVoltage = 9.0f;
-    tick(26000);
+    tick(initialBootEnd + 8000U);
     assert(state == State::Grace);
     inputVoltage = 0.0f;
-    const uint32_t graceDeadline = 26000 + kGracePeriodMs;
+    const uint32_t graceDeadline = initialBootEnd + 8000U + kGracePeriodMs;
     tick(graceDeadline - 1);
     assert(state == State::Grace);
     assert(pinLevels[kRequestShutdownPin] == HIGH);
@@ -115,14 +123,21 @@ int main()
     assert(pinLevels[kRequestShutdownPin] == LOW);
     assert(pinLevels[kBuckEnablePin] == LOW);
     inputVoltage = 12.0f;
+    Serial.output.clear();
     shutdownOkPulse();
     tick(graceDeadline + 1000);
     assert(state == State::Recovery);
+    const auto confirmation = Serial.output.find("Shutdown_OK received");
+    assert(confirmation != std::string::npos);
+    shutdownOkPulse();
     for (uint32_t t = graceDeadline + 2000; t <= graceDeadline + 6000; t += 1000)
         tick(t);
+    assert(Serial.output.find("Shutdown_OK received", confirmation + 1) == std::string::npos);
     assert(state == State::Booting);
-    tick(graceDeadline + 7000);
-    tick(graceDeadline + 12000);
+    const uint32_t firstRecoveryBootStart = graceDeadline + 6000U;
+    tick(firstRecoveryBootStart + kBootPeriodMs - 1U);
+    assert(state == State::Booting);
+    tick(firstRecoveryBootStart + kBootPeriodMs);
     assert(state == State::Idle);
 
     inputVoltage = 0.0f;
@@ -172,37 +187,42 @@ int main()
     assert(pinLevels[kRequestShutdownPin] == HIGH);
     shutdownOkPulse();
     assert(!shutdownOkPending());
-    tick(722000);
-    tick(727000);
+    const uint32_t secondRecoveryBootStart = 721000;
+    tick(secondRecoveryBootStart + kBootPeriodMs - 1U);
+    assert(state == State::Booting);
+    tick(secondRecoveryBootStart + kBootPeriodMs);
     assert(state == State::Idle);
 
     inputVoltage = 0.0f;
     packVoltage = 6.3f;
-    tick(730000);
-    tick(731000);
-    tick(732000);
+    const uint32_t secondRecoveryBootEnd = secondRecoveryBootStart + kBootPeriodMs;
+    tick(secondRecoveryBootEnd + 1000U);
     assert(state == State::Grace);
-    tick(733000);
+    tick(secondRecoveryBootEnd + 2000U);
+    tick(secondRecoveryBootEnd + 3000U);
+    assert(state == State::Grace);
+    tick(secondRecoveryBootEnd + 4000U);
     assert(state == State::Shutdown);
-    tick(734000);
+    tick(secondRecoveryBootEnd + 5000U);
     assert(pinLevels[kBuckEnablePin] == HIGH);
-    assert(pinReads[4] == 0);
+    assert(pinReads[kForceShutdownButtonPin] > 0);
 
     // Power returns during shutdown, but the Pi never signals completion.
     inputVoltage = 0.0f;
     packVoltage = 6.9f;
     setBuck(true);
-    enterGrace(800000);
-    tick(801000);
-    tick(802000);
-    tick(803000);
+    const uint32_t watchdogGraceStart = secondRecoveryBootEnd + 10000U;
+    enterGrace(watchdogGraceStart);
+    tick(watchdogGraceStart + 1000U);
+    tick(watchdogGraceStart + 2000U);
+    tick(watchdogGraceStart + 3000U);
     assert(state == State::Shutdown);
     assert(pinLevels[kRequestShutdownPin] == LOW);
     assert(!shutdownOkPending());
     inputVoltage = 12.0f;
-    for (uint32_t t = 804000; t <= 809000; t += 1000)
+    for (uint32_t t = watchdogGraceStart + 4000U; t <= watchdogGraceStart + 9000U; t += 1000U)
         tick(t);
-    const uint32_t shutdownDeadline = 803000 + kShutdownWatchdogMs;
+    const uint32_t shutdownDeadline = watchdogGraceStart + 3000U + kShutdownWatchdogMs;
     tick(shutdownDeadline - 1);
     assert(state == State::Shutdown);
     assert(pinLevels[kBuckEnablePin] == LOW);
@@ -210,41 +230,50 @@ int main()
     assert(state == State::Recovery);
     assert(pinLevels[kBuckEnablePin] == HIGH);
     assert(pinLevels[kRequestShutdownPin] == LOW);
+    Serial.output.clear();
+    shutdownOkPulse();
     tick(shutdownDeadline + 1999);
     assert(state == State::Recovery);
+    assert(Serial.output.find("Shutdown_OK received") != std::string::npos);
     tick(shutdownDeadline + 2000);
     assert(state == State::Booting);
     assert(pinLevels[kBuckEnablePin] == LOW);
     assert(pinLevels[kRequestShutdownPin] == HIGH);
-    tick(shutdownDeadline + 3000);
-    tick(shutdownDeadline + 8000);
+    const uint32_t secondPowerCycleBootStart = shutdownDeadline + 2000U;
+    tick(secondPowerCycleBootStart + kBootPeriodMs - 1U);
+    assert(state == State::Booting);
+    tick(secondPowerCycleBootStart + kBootPeriodMs);
     assert(state == State::Idle);
 
     // The battery floor must enter Recovery without a shutdown confirmation.
     inputVoltage = 0.0f;
     packVoltage = 6.9f;
-    tick(1100000);
-    tick(1101000);
-    tick(1102000);
-    tick(1103000);
+    const uint32_t secondPowerCycleBootEnd = secondPowerCycleBootStart + kBootPeriodMs;
+    tick(secondPowerCycleBootEnd + 1000U);
+    tick(secondPowerCycleBootEnd + 2000U);
+    tick(secondPowerCycleBootEnd + 3000U);
+    tick(secondPowerCycleBootEnd + 4000U);
     assert(state == State::Shutdown);
     packVoltage = 6.3f;
-    tick(1104000);
+    tick(secondPowerCycleBootEnd + 5000U);
     assert(state == State::Recovery);
     assert(pinLevels[kBuckEnablePin] == HIGH);
     assert(pinLevels[kRequestShutdownPin] == LOW);
-    tick(1110000);
+    const uint32_t floorRecoveryStart = secondPowerCycleBootEnd + 5000U;
+    tick(floorRecoveryStart + 6000U);
     assert(state == State::Recovery);
     inputVoltage = 12.0f;
-    for (uint32_t t = 1111000; t <= 1115000; t += 1000)
+    for (uint32_t t = floorRecoveryStart + 7000U; t <= floorRecoveryStart + 11000U; t += 1000U)
         tick(t);
     assert(state == State::Recovery);
-    tick(1116000);
+    const uint32_t thirdRecoveryBootStart = floorRecoveryStart + 12000U;
+    tick(thirdRecoveryBootStart);
     assert(state == State::Booting);
     assert(pinLevels[kBuckEnablePin] == LOW);
     assert(pinLevels[kRequestShutdownPin] == HIGH);
-    tick(1117000);
-    tick(1122000);
+    tick(thirdRecoveryBootStart + kBootPeriodMs - 1U);
+    assert(state == State::Booting);
+    tick(thirdRecoveryBootStart + kBootPeriodMs);
     assert(state == State::Idle);
 
     // Timeout arithmetic remains valid when millis() wraps around.
@@ -277,53 +306,114 @@ int main()
     tick(400000 + kGracePeriodMs);
     assert(state == State::Idle);
 
-    // Power loss during boot waits until readiness; low battery is acted on then.
+    // Booting ignores readiness and battery signals for its full period.
     setBuck(true);
     digitalWrite(kRequestShutdownPin, HIGH);
-    requestLineHigh = false;
-    enterBooting(800000);
+    const uint32_t bootStart = UINT32_MAX - 60000U;
     inputVoltage = 0.0f;
     packVoltage = 6.3f;
-    tick(800000);
-    tick(810000);
+    enterBooting(bootStart);
+    tick(bootStart + kBootPeriodMs - 1U);
     assert(state == State::Booting);
+    tick(bootStart + kBootPeriodMs);
+    assert(state == State::Grace);
     assert(pinLevels[kBuckEnablePin] == LOW);
-    requestLineHigh = true;
-    tick(811000);
-    tick(815999);
-    assert(state == State::Booting);
-    requestLineHigh = false;
-    tick(816000);
-    requestLineHigh = true;
-    tick(817000);
-    tick(821999);
-    assert(state == State::Booting);
-    tick(822000);
+    assert(pinLevels[kRequestShutdownPin] == HIGH);
+    assert(pinReads[kRequestShutdownPin] == 0);
+    tick(bootStart + kBootPeriodMs + 1000U);
+    tick(bootStart + kBootPeriodMs + 2000U);
+    assert(state == State::Grace);
+    tick(bootStart + kBootPeriodMs + 3000U);
     assert(state == State::Shutdown);
-    assert(pinLevels[kBuckEnablePin] == LOW);
+
+    // The force-shutdown button is active-low and requires a debounce interval.
+    // The status LED stays on while held, and shutdown starts only after release.
+    inputVoltage = 12.0f;
+    shutdownOkPulse();
+    tick(clockMs + 1000U);
+    assert(state == State::Recovery);
+    const uint32_t forceRecoveryStart = clockMs;
+    tick(forceRecoveryStart + kPowerInterruptionMs - 1U);
+    assert(state == State::Recovery);
+    tick(forceRecoveryStart + kMainsRecoveryStableMs - 1U);
+    assert(state == State::Recovery);
+    tick(forceRecoveryStart + kMainsRecoveryStableMs);
+    assert(state == State::Booting);
+    const uint32_t forceBootStart = clockMs;
+    tick(forceBootStart + kBootPeriodMs);
+    assert(state == State::Idle);
+
+    setInputLevel(kForceShutdownButtonPin, LOW);
+    const uint32_t forcePressAt = clockMs;
+    tick(forcePressAt);
+    tick(forcePressAt + kForceShutdownButtonDebounceMs - 1U);
+    assert(state == State::Idle);
+    tick(forcePressAt + kForceShutdownButtonDebounceMs);
+    assert(state == State::ForceShutdown);
+    assert(pinLevels[kStatusPin] == HIGH);
+    tick(clockMs + 100U);
+    assert(state == State::ForceShutdown);
+    assert(pinLevels[kStatusPin] == HIGH);
+
+    setInputLevel(kForceShutdownButtonPin, HIGH);
+    const uint32_t forceReleaseAt = clockMs;
+    tick(forceReleaseAt);
+    tick(forceReleaseAt + kForceShutdownButtonDebounceMs - 1U);
+    assert(state == State::ForceShutdown);
+    tick(forceReleaseAt + kForceShutdownButtonDebounceMs);
+    assert(state == State::Shutdown);
     assert(pinLevels[kRequestShutdownPin] == LOW);
 
-    // A missing ready indication cannot hold boot forever, including on wrap.
-    requestLineHigh = false;
-    packVoltage = 8.0f;
-    shutdownRequestActive = false;
-    digitalWrite(kRequestShutdownPin, HIGH);
-    const uint32_t bootStart = UINT32_MAX - 1000U;
-    enterBooting(bootStart);
-    tick(bootStart + kBootWatchdogMs - 1U);
-    assert(state == State::Booting);
-    tick(bootStart + kBootWatchdogMs);
-    assert(state == State::Grace);
-    assert(stateStartedAt == bootStart + kBootWatchdogMs);
+    // A press begun before Recovery must not be interpreted as a restart.
+    setInputLevel(kForceShutdownButtonPin, LOW);
+    tick(clockMs + 1U);
+    tick(clockMs + kForceShutdownButtonDebounceMs);
+    shutdownOkPulse();
+    tick(clockMs + 1U);
+    assert(state == State::Recovery);
+    assert(pinLevels[kBuckEnablePin] == HIGH);
+    tick(clockMs + kMainsRecoveryStableMs + kPowerInterruptionMs);
+    assert(state == State::Recovery);
+    setInputLevel(kForceShutdownButtonPin, HIGH);
+    tick(clockMs + 1U);
+    tick(clockMs + kForceShutdownButtonDebounceMs);
+    tick(clockMs + kPowerInterruptionMs);
+    assert(state == State::Recovery);
+    assert(pinLevels[kRequestShutdownPin] == LOW);
+    assert(pinLevels[kBuckEnablePin] == HIGH);
 
-    // The watchdog wins if the ready signal arrives too close to its deadline.
+    // A new press and release requests restart, but stable mains is still required.
+    inputVoltage = 0.0f;
+    tick(clockMs + kMainsSampleIntervalMs);
+    setInputLevel(kForceShutdownButtonPin, LOW);
+    tick(clockMs + 1U);
+    tick(clockMs + kForceShutdownButtonDebounceMs);
+    assert(state == State::Recovery);
+    tick(clockMs + 100U);
+    assert(state == State::Recovery);
+    setInputLevel(kForceShutdownButtonPin, HIGH);
+    tick(clockMs + 1U);
+    tick(clockMs + kForceShutdownButtonDebounceMs - 1U);
+    assert(state == State::Recovery);
+    tick(clockMs + 1U);
+    assert(state == State::Recovery);
+    assert(pinLevels[kBuckEnablePin] == HIGH);
     inputVoltage = 12.0f;
-    requestLineHigh = false;
-    enterBooting(200000);
-    tick(200000);
-    requestLineHigh = true;
-    tick(200000 + kBootWatchdogMs - 1000U);
+    tick(clockMs + kMainsSampleIntervalMs);
+    const uint32_t mainsRestoredAt = clockMs;
+    tick(mainsRestoredAt + kMainsRecoveryStableMs - kForceShutdownButtonDebounceMs - 1U);
+    assert(state == State::Recovery);
+    setInputLevel(kForceShutdownButtonPin, LOW);
+    tick(clockMs);
+    tick(clockMs + kForceShutdownButtonDebounceMs);
+    tick(mainsRestoredAt + kMainsRecoveryStableMs);
+    assert(state == State::Recovery);
+    setInputLevel(kForceShutdownButtonPin, HIGH);
+    tick(clockMs + 1U);
+    tick(clockMs + kForceShutdownButtonDebounceMs);
     assert(state == State::Booting);
-    tick(200000 + kBootWatchdogMs);
-    assert(state == State::Idle);
+    assert(pinLevels[kBuckEnablePin] == LOW);
+    assert(pinLevels[kRequestShutdownPin] == HIGH);
+    tick(clockMs + 1U);
+    assert(state == State::Booting);
 }

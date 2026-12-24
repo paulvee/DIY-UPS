@@ -47,7 +47,7 @@ namespace
 
     constexpr float kCellLowShutdownV = 7.0f; // 2S pack voltage threshold
     constexpr float kCellFloorV = 6.4f;       // buck-off floor during ShutDown
-    constexpr uint8_t kLowVoltageConfirmReads = 3;
+    constexpr std::uint8_t kLowVoltageConfirmReads = 3;
     constexpr uint32_t kBatteryCheckIntervalMs = 1000UL;
 
 #if defined(UPS_BOARD_ESP32C3_WAVESHARE) && CONFIG_IDF_TARGET_ESP32C3
@@ -56,6 +56,7 @@ namespace
     constexpr int kRequestShutdownPin = 5;
     constexpr int kBuckEnablePin = 7;
     constexpr int kStatusPin = 3;
+    constexpr int kForceShutdownButtonPin = 21;
     constexpr int kBattery_ADC_Pin = 0;
     constexpr int kMains_ADC_Pin = 1; // 12 V mains monitor
     // Waveshare ESP32-C3 Zero has on-board WS2812 RGB LED. Shows the state in
@@ -69,6 +70,7 @@ namespace
     constexpr int kRequestShutdownPin = 5;
     constexpr int kBuckEnablePin = 7;
     constexpr int kStatusPin = 3;
+    constexpr int kForceShutdownButtonPin = 21;
     constexpr int kBattery_ADC_Pin = 0;
     constexpr int kMains_ADC_Pin = 1; // 12 V mains monitor
 #define USE_RGB_STATUS 0
@@ -78,6 +80,7 @@ namespace
     constexpr int kRequestShutdownPin = 16;
     constexpr int kBuckEnablePin = 25;
     constexpr int kStatusPin = 17;
+    constexpr int kForceShutdownButtonPin = 26;
     constexpr int kBattery_ADC_Pin = 34;
     constexpr int kMains_ADC_Pin = 35; // 12 V mains monitor
 #define USE_RGB_STATUS 0
@@ -94,17 +97,24 @@ namespace
 #endif
 
     constexpr uint32_t kPowerInterruptionMs = 2000UL; // 2s, to be verified on real Pi
-    constexpr uint32_t kStartupFlashMs = 6000UL;      // 6s
-    constexpr uint32_t kBootReadyMarginMs = 5000UL;
-    constexpr uint32_t kBootWatchdogMs = 2UL * 60UL * 1000UL;
+    constexpr uint32_t kBootPeriodMs = 35UL * 1000UL; // Booting time in seconds on Trixy:
+                                                      //   230s on a Pi 1 Model B (no WiFi)
+                                                      //   35s on a Pi 4 Model B (no WiFi))
+                                                      //   120s on Pi Zero W (including WiFi)
+                                                      // measure it on your fully loaded Pi for accuracy
+
+    constexpr uint32_t kRecoveryPeriodMs = 1UL * 60UL * 1000UL; // 1min
+
+    constexpr uint32_t kForceShutdownButtonDebounceMs = 50UL;
 
     // State machine for UPS operation
-    enum class State : uint8_t
+    enum class State : std::uint8_t
     {
         BootWaitForPower,
         Booting,
         Idle,
         Grace,
+        ForceShutdown,
         Shutdown,
         Recovery,
     };
@@ -114,7 +124,7 @@ namespace
     uint32_t lastBatteryCheckAt = 0;
     uint32_t lastMainsSampleAt = 0;
     uint32_t mainsAvailableSince = 0;
-    uint8_t lowVoltageReads = 0;
+    std::uint8_t lowVoltageReads = 0;
     uint32_t lastAdcLogAt = 0;
     float mainsVoltage = 0.0f;
     bool mainsVoltageSampled = false;
@@ -122,18 +132,26 @@ namespace
     bool mainsAvailableTiming = false;
     bool statusOutput = false;
     State statusState = State::BootWaitForPower;
-    bool bootReadyTiming = false;
-    bool bootLowBatteryConfirmed = false;
-    uint32_t bootReadySince = 0;
     portMUX_TYPE shutdownOkMux = portMUX_INITIALIZER_UNLOCKED;
     volatile bool shutdownRequestActive = false;
     volatile bool shutdownOkReceived = false;
+    volatile bool shutdownOkUnreported = false;
+    bool forceShutdownButtonRawPressed = false;
+    bool forceShutdownButtonPressed = false;
+    uint32_t forceShutdownButtonLastChangeAt = 0;
+    bool forcedShutdown = false;
+    bool restartButtonPressed = false;
+    bool restartRequested = false;
 
     void IRAM_ATTR onShutdownOk()
     {
         portENTER_CRITICAL_ISR(&shutdownOkMux);
         if (shutdownRequestActive)
         {
+            if (!shutdownOkReceived)
+            {
+                shutdownOkUnreported = true;
+            }
             shutdownOkReceived = true;
         }
         portEXIT_CRITICAL_ISR(&shutdownOkMux);
@@ -172,11 +190,12 @@ namespace
      */
     bool pinsAreConfigured()
     {
-        constexpr std::array<int, 6> pins = {
+        constexpr std::array<int, 7> pins = {
             kShutdownOkPin,
             kRequestShutdownPin,
             kBuckEnablePin,
             kStatusPin,
+            kForceShutdownButtonPin,
             kBattery_ADC_Pin,
             kMains_ADC_Pin,
         };
@@ -217,6 +236,8 @@ namespace
             return "Idle";
         case State::Grace:
             return "Grace";
+        case State::ForceShutdown:
+            return "ForceShutdown";
         case State::Shutdown:
             return "Shutdown";
         case State::Recovery:
@@ -256,8 +277,6 @@ namespace
 
     void enterBooting(uint32_t now)
     {
-        bootReadyTiming = false;
-        bootLowBatteryConfirmed = false;
         enterState(State::Booting, now);
     }
 
@@ -300,9 +319,9 @@ namespace
      * Called by: setStatus()
      * Returns: void; r/g/b are updated output parameters
      */
-    void stateColor(State s, uint8_t &r, uint8_t &g, uint8_t &b)
+    void stateColor(State s, std::uint8_t &r, std::uint8_t &g, std::uint8_t &b)
     {
-        constexpr uint8_t kLevel = 8;
+        constexpr std::uint8_t kLevel = 8;
         r = g = b = 0;
         switch (s)
         {
@@ -312,6 +331,10 @@ namespace
             break;
         case State::Grace:
             g = kLevel; // green
+            break;
+        case State::ForceShutdown:
+            r = kLevel; // magenta
+            b = kLevel;
             break;
         case State::Shutdown:
             b = kLevel; // blue
@@ -342,7 +365,7 @@ namespace
             statusOutput = on;
             statusState = state;
 #if USE_RGB_STATUS
-            uint8_t r, g, b;
+            std::uint8_t r, g, b;
             stateColor(state, r, g, b);
             // This LED shows red and green swapped with the core's byte order
             neopixelWrite(kRgbLedPin, on ? g : 0, on ? r : 0, on ? b : 0);
@@ -364,15 +387,16 @@ namespace
         switch (state)
         {
         case State::Booting:
-            on = stateElapsed < kStartupFlashMs
-                     ? ((stateElapsed / 1000UL) % 2UL == 0UL)
-                     : stateElapsed % 5000UL < 500UL;
+            on = stateElapsed % 1000UL < 500UL;
             break;
         case State::Idle:
             on = stateElapsed % 5000UL < 500UL;
             break;
         case State::Grace:
             on = stateElapsed % 2000UL < 500UL;
+            break;
+        case State::ForceShutdown:
+            on = true;
             break;
         case State::Recovery:
             on = stateElapsed % 1000UL < 500UL;
@@ -515,7 +539,7 @@ namespace
 
         const float vBat = readBatteryVoltage();
         lowVoltageReads = (vBat < kCellLowShutdownV)
-                              ? static_cast<uint8_t>(lowVoltageReads + 1)
+                              ? static_cast<std::uint8_t>(lowVoltageReads + 1)
                               : 0;
         return lowVoltageReads >= kLowVoltageConfirmReads;
     }
@@ -544,20 +568,59 @@ namespace
         return false;
     }
 
-    /*********************************************************************
-     * Update the controller state based on power status,
-     * battery voltage, and elapsed time.
-     *
-     * Returns: void
-     * Parameters: now - current millisecond timestamp
-     * Called by: loop()
-     */
+    bool updateForceShutdownButton(uint32_t now)
+    {
+        const bool rawPressed = digitalRead(kForceShutdownButtonPin) == LOW;
+
+        if (rawPressed != forceShutdownButtonRawPressed)
+        {
+            forceShutdownButtonRawPressed = rawPressed;
+            forceShutdownButtonLastChangeAt = now;
+        }
+
+        if (elapsed(now, forceShutdownButtonLastChangeAt,
+                    kForceShutdownButtonDebounceMs) &&
+            forceShutdownButtonPressed != forceShutdownButtonRawPressed)
+        {
+            forceShutdownButtonPressed = forceShutdownButtonRawPressed;
+        }
+
+        return forceShutdownButtonPressed;
+    }
+
     void updateController(uint32_t now)
     {
+        portENTER_CRITICAL(&shutdownOkMux);
+        const bool reportShutdownOk = shutdownOkUnreported;
+        shutdownOkUnreported = false;
+        portEXIT_CRITICAL(&shutdownOkMux);
+        if (reportShutdownOk)
+        {
+            Serial.printf("[%lu s] Shutdown_OK received\n",
+                          static_cast<unsigned long>(now / 1000UL));
+        }
+
         updateMainsVoltage(now);
         const bool mainsAvailable = mainsVoltageSampled && mainsAvailableTiming;
         const bool mainsStable = mainsAvailable &&
                                  elapsed(now, mainsAvailableSince, kMainsRecoveryStableMs);
+        const bool buttonWasDown = forceShutdownButtonPressed;
+        const bool forceShutdownButtonDown = updateForceShutdownButton(now);
+
+        if (forceShutdownButtonDown &&
+            state != State::ForceShutdown &&
+            state != State::Shutdown &&
+            state != State::Recovery)
+        {
+#if DEBUG_PRINT
+            Serial.printf("[%lu s] Force-shutdown button pressed\n",
+                          static_cast<unsigned long>(now / 1000UL));
+#endif
+            forcedShutdown = true;
+            restartButtonPressed = false;
+            restartRequested = false;
+            enterState(State::ForceShutdown, now);
+        }
 
         switch (state)
         {
@@ -572,47 +635,11 @@ namespace
             break;
 
         case State::Booting:
-            if (mainsAvailable)
+            if (elapsed(now, stateStartedAt, kBootPeriodMs))
             {
-                lowVoltageReads = 0;
-                lastBatteryCheckAt = now;
-                bootLowBatteryConfirmed = false;
-            }
-            else if (batteryLow(now))
-            {
-                bootLowBatteryConfirmed = true;
-            }
-
-            if (digitalRead(kRequestShutdownPin) == HIGH)
-            {
-                if (!bootReadyTiming)
-                {
-                    bootReadyTiming = true;
-                    bootReadySince = now;
-                }
-            }
-            else
-            {
-                bootReadyTiming = false;
-            }
-            if ((bootReadyTiming && elapsed(now, bootReadySince, kBootReadyMarginMs)) ||
-                elapsed(now, stateStartedAt, kBootWatchdogMs))
-            {
-                if (elapsed(now, stateStartedAt, kBootWatchdogMs) &&
-                    !(bootReadyTiming && elapsed(now, bootReadySince, kBootReadyMarginMs)))
-                {
-                    Serial.printf("[%lu s] WARNING: boot watchdog expired\n",
-                                  static_cast<unsigned long>(now / 1000UL));
-                }
                 if (mainsAvailable)
                 {
                     enterState(State::Idle, now);
-                }
-                else if (bootLowBatteryConfirmed)
-                {
-                    Serial.printf("[%lu s] Low battery during boot; requesting shutdown\n",
-                                  static_cast<unsigned long>(now / 1000UL));
-                    beginShutdown(now);
                 }
                 else
                 {
@@ -648,6 +675,17 @@ namespace
             }
             break;
 
+        case State::ForceShutdown:
+            if (!forceShutdownButtonDown)
+            {
+#if DEBUG_PRINT
+                Serial.printf("[%lu s] Force-shutdown button released; requesting shutdown\n",
+                              static_cast<unsigned long>(now / 1000UL));
+#endif
+                beginShutdown(now);
+            }
+            break;
+
         case State::Shutdown:
             // End shutdown when the Pi is down, the battery reaches its floor,
             // or the shutdown watchdog expires.
@@ -669,13 +707,32 @@ namespace
             // In the recovery state, we give time for the Pi to be completely power-less
             // and wait for main power to stabilize after the shutdown.
             // After that we can safely resume the normal UPS operation.
-            if (mainsStable && elapsed(now, stateStartedAt, kPowerInterruptionMs))
+            if (forcedShutdown && !restartRequested)
+            {
+                if (forceShutdownButtonDown && !buttonWasDown)
+                {
+                    restartButtonPressed = true;
+                }
+                else if (restartButtonPressed && !forceShutdownButtonDown)
+                {
+                    restartRequested = true;
+#if DEBUG_PRINT
+                    Serial.printf("[%lu s] Restart requested\n",
+                                  static_cast<unsigned long>(now / 1000UL));
+#endif
+                }
+            }
+            if ((!forcedShutdown || (restartRequested && !forceShutdownButtonDown)) &&
+                mainsStable && elapsed(now, stateStartedAt, kPowerInterruptionMs))
             {
                 portENTER_CRITICAL(&shutdownOkMux);
                 shutdownRequestActive = false;
                 digitalWrite(kRequestShutdownPin, HIGH);
                 shutdownOkReceived = false;
                 portEXIT_CRITICAL(&shutdownOkMux);
+                forcedShutdown = false;
+                restartButtonPressed = false;
+                restartRequested = false;
                 setBuck(true);
                 enterBooting(now);
             }
@@ -703,11 +760,13 @@ void setup()
     if (!pinsAreConfigured())
     {
         Serial.println(
-            "ERROR: Assign six unique GPIO pins in src/main.cpp before use.");
+            "ERROR: Assign seven unique GPIO pins in src/main.cpp before use.");
         return;
     }
     hardwareConfigured = true;
 
+    digitalWrite(kForceShutdownButtonPin, HIGH);
+    pinMode(kForceShutdownButtonPin, INPUT_PULLUP);
     digitalWrite(kRequestShutdownPin, HIGH);
     pinMode(kRequestShutdownPin, OUTPUT_OPEN_DRAIN);
     setBuck(false);

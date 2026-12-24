@@ -182,3 +182,25 @@ relying on the service. The unit runs as root and restarts if the monitor exits
 unexpectedly. When upgrading an existing installation, change
 `request_pin = 17` to `request_pin = 4` in `/etc/ups-daemon.conf`; the installer
 preserves existing configuration files.
+
+## Transfer files from Linux Mint
+
+From the repository folder on Linux Mint, transfer the `RPi` directory to the
+Pi's home directory with:
+
+```sh
+sh RPi/Transfer-ups.sh
+```
+
+Enter the Pi's IP address or hostname and username when prompted. SSH will
+request the password if needed; the script does not store it. The first
+connection may also ask you to verify the Pi's host key. Existing files in
+`~/RPi` with matching names will be overwritten.
+
+This only copies the files; it does not install or start the service. After
+connecting to the Pi over SSH, run the installer separately when ready:
+
+```sh
+cd ~/RPi
+sudo sh Install-ups.sh
+```

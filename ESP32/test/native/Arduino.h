@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
+#include <string>
 
 constexpr int HIGH = 1;
 constexpr int LOW = 0;
@@ -23,12 +25,18 @@ inline void portEXIT_CRITICAL_ISR(portMUX_TYPE *) {}
 
 struct FakeSerial
 {
+    std::string output;
     void begin(unsigned long) {}
     void println(const char *) {}
     void println() {}
     void print(const char *) {}
     template <typename... Args>
-    void printf(const char *, Args...) {}
+    void printf(const char *format, Args... args)
+    {
+        char buffer[256];
+        std::snprintf(buffer, sizeof(buffer), format, args...);
+        output += buffer;
+    }
     explicit operator bool() const { return true; }
 };
 
